@@ -49,6 +49,97 @@ function Switch({ label, on, onChange }) {
   );
 }
 
+const fmtClock = (ms) => {
+  const t = Math.max(0, Math.round(ms / 1000));
+  return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
+};
+
+const WARMUP_STATE = {
+  idle: ['Not started', 'off'],
+  running: ['Running', 'ok'],
+  paused: ['Paused', 'warn'],
+  completed: ['Completed', 'busy'],
+  stopped: ['Stopped', 'off'],
+};
+
+// TikTok Warmup: the user watches; the app opens niche searches, shows matching videos, counts down 30 minutes and
+// posts a short comment only after the user confirms it.
+function WarmupCard({ w, onNotice, refresh }) {
+  const [pick, setPick] = useState({});
+  const [label, tone] = WARMUP_STATE[w.state] || ['Not started', 'off'];
+  const active = w.state === 'running' || w.state === 'paused';
+  const pct = Math.min(100, (w.elapsedMs / w.durationMs) * 100);
+  const act = async (p) => { const r = await p; if (r && r.ok === false && r.message) onNotice({ tone: 'warn', title: r.message }); refresh(); };
+  const comment = async (target, text, who) => {
+    if (!window.confirm(`Post the comment "${text}" on ${who}? It is posted from your TikTok account.`)) return;
+    const r = await window.api.warmupComment(target, text, true);
+    onNotice(r.ok ? { tone: 'ok', title: `Comment "${text}" posted` } : { tone: 'warn', title: r.message || 'Comment not posted' });
+    refresh();
+  };
+  return (
+    <section className="card warmup">
+      <div className="warmup-head">
+        <div>
+          <h2>TikTok Warmup <span className={`pill ${tone}`}>{label}</span></h2>
+          <p className="hint">You watch the videos yourself - the app opens niche searches, shows matching videos and posts a short comment only when you approve it. Nothing is liked, watched or commented automatically.</p>
+        </div>
+        <div className="countdown">
+          <span className="clock">{fmtClock(w.remainingMs)}</span>
+          <span className="muted">remaining of {Math.round(w.durationMs / 60000)} min</span>
+        </div>
+      </div>
+      <div className="bar"><span style={{ width: `${pct}%` }} /></div>
+      <div className="warmup-stats">
+        <span><strong>{w.relevant}</strong> relevant videos discovered</span>
+        <span><strong>{w.discovered}</strong> videos seen in TikTok's lists</span>
+        <span>Session: <strong>{fmtClock(w.elapsedMs)}</strong> of {fmtClock(w.durationMs)}</span>
+        {w.state === 'completed' && <span className="ok-text">Session completed ✓</span>}
+        {w.message && <span className="muted">{w.message}</span>}
+      </div>
+      {active && (
+        <div className="warmup-actions">
+          {w.state === 'running'
+            ? <button className="btn small" onClick={() => act(window.api.warmupPause())}>Pause</button>
+            : <button className="btn small primary" onClick={() => act(window.api.warmupResume())}>Resume</button>}
+          <button className="btn small" disabled={w.state !== 'running'} onClick={() => act(window.api.warmupSearch())}>Next niche search</button>
+          <button className="btn small" disabled={w.state !== 'running'} onClick={() => act(window.api.warmupForYou())}>Open For You feed</button>
+          <span className="comment-current">
+            Comment on the video open in TikTok:
+            {w.quickComments.map((c) => <button key={c} className="chip" onClick={() => comment('current', c, 'the video open in your TikTok tab')}>{c}</button>)}
+          </span>
+        </div>
+      )}
+      {w.videos.length > 0 && (
+        <ul className="warmup-videos">
+          {w.videos.map((v) => (
+            <li key={v.id}>
+              <div className="vid-text">
+                <strong>@{v.author}</strong> <span className="muted">· {v.source}{v.views ? ` · ${v.views.toLocaleString()} views` : ''}</span>
+                <span className="vid-desc">{v.desc || '(no description)'}</span>
+                <span className="tags">{v.matches.map((m) => `#${m}`).join(' ')}</span>
+              </div>
+              <div className="vid-actions">
+                <button className="btn small" onClick={() => act(window.api.warmupOpen(v.url))}>Open</button>
+                <select value={pick[v.id] || ''} onChange={(e) => setPick({ ...pick, [v.id]: e.target.value })}>
+                  <option value="">Comment...</option>
+                  {w.quickComments.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+                <button className="btn small" disabled={!pick[v.id]} onClick={() => comment(v.url, pick[v.id], `@${v.author}'s video`)}>Post</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {w.errors.length > 0 && (
+        <details className="warmup-errors">
+          <summary>Error log ({w.errors.length})</summary>
+          <ul>{w.errors.map((e, i) => <li key={i}><span className="muted">{new Date(e.at).toLocaleTimeString()}</span> {e.message}</li>)}</ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 const WORKER_STATE = {
   working: ['Working', 'busy'],
   idle: ['Idle', 'ok'],
@@ -250,6 +341,7 @@ export default function App() {
           <div className="hero-actions">
             <Switch label="Generate images" on={sw.generate} onChange={(v) => toggle('generate', v)} />
             <Switch label="Auto upload to TikTok" on={sw.upload} onChange={(v) => toggle('upload', v)} />
+            <Switch label="TikTok Warmup" on={!!(state.warmup && state.warmup.on)} onChange={async (v) => { setNotice(null); const r = await api.setWarmup(v); if (r && r.ok === false && r.message) setNotice({ tone: 'warn', title: r.message, text: r.instructions }); refresh(); }} />
             <button className="btn ghost" disabled={checking} onClick={check}>{checking ? 'Checking...' : 'Check Chrome'}</button>
           </div>
         </div>
@@ -278,6 +370,8 @@ export default function App() {
         <div className="card stat"><span className="num">{ov.scheduledOnTikTok}</span><span className="lbl">Posts scheduled on TikTok</span></div>
         <div className="card stat"><span className="num">{ov.published}</span><span className="lbl">Posts published{ov.publishedToday ? ` · ${ov.publishedToday} today` : ''}</span></div>
       </section>
+
+      {state.warmup && <WarmupCard w={state.warmup} onNotice={setNotice} refresh={refresh} />}
 
       <section className="card settings">
         <div className="setting">

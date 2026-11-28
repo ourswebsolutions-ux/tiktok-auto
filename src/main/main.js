@@ -12,6 +12,7 @@ const { createLogger } = require('./logger');
 const { enableAutostart } = require('./autostart');
 const { MAX_DAILY } = require('./scheduler');
 const { setupAutoUpdate } = require('./updater');
+const { Warmup } = require('./warmup');
 
 app.setName('tiktok-auto-poster');
 const startHidden = process.argv.includes('--hidden');
@@ -95,6 +96,8 @@ if (!app.requestSingleInstanceLock()) {
       try { if (Notification.isSupported()) new Notification({ title, body: String(body || '').slice(0, 250), icon: ICON }).show(); } catch (_) { /* ignore */ }
     };
     engine = new Engine({ store, chrome, dirs, log, notify });
+    // TikTok Warmup assistant: same Chrome connection, its own tab; independent of the Auto Poster.
+    const warmup = new Warmup({ chrome, log });
 
     let pending = null;
     engine.on('change', () => {
@@ -103,7 +106,26 @@ if (!app.requestSingleInstanceLock()) {
       pending = setTimeout(() => { pending = null; if (win) win.webContents.send('state:changed'); }, 150);
     });
 
-    ipcMain.handle('state:get', () => ({ ...engine.snapshot(), app: { version: app.getVersion(), update: updater ? updater.state : null } }));
+    warmup.on('change', () => {
+      if (pending) return;
+      pending = setTimeout(() => { pending = null; if (win) win.webContents.send('state:changed'); }, 150);
+    });
+    ipcMain.handle('state:get', () => ({ ...engine.snapshot(), warmup: warmup.snapshot(), app: { version: app.getVersion(), update: updater ? updater.state : null } }));
+    ipcMain.handle('warmup:set', async (_e, on) => {
+      if (on) {
+        const probe = await chrome.probe();
+        if (!probe.available) return { ok: false, message: probe.reason, instructions: probe.instructions };
+        try { await chrome.connect(); } catch (e) { return { ok: false, message: e.message }; }
+        return warmup.start();
+      }
+      return warmup.stop(false);
+    });
+    ipcMain.handle('warmup:pause', () => warmup.pause());
+    ipcMain.handle('warmup:resume', () => warmup.resume());
+    ipcMain.handle('warmup:search', () => warmup.openSearch().catch((e) => ({ ok: false, message: e.message })));
+    ipcMain.handle('warmup:foryou', () => warmup.openForYou().catch((e) => ({ ok: false, message: e.message })));
+    ipcMain.handle('warmup:open', (_e, url) => warmup.openVideo(url).catch((e) => ({ ok: false, message: e.message })));
+    ipcMain.handle('warmup:comment', (_e, target, text, approved) => warmup.comment(target, text, { approved: approved === true }));
     ipcMain.handle('prompt:add', (_e, text) => {
       const t = String(text || '').trim();
       if (!t) return { ok: false, message: 'Prompt is empty' };

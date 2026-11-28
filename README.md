@@ -133,6 +133,20 @@ posting times are the same in both modes, and automation runs continuously until
 - Turning *Generate images* OFF stops all tabs' jobs and retries and closes the managed tabs. Mode and tab count are
   remembered.
 
+## TikTok Warmup (30-minute session, you stay in control)
+
+The *TikTok Warmup* switch (next to *Auto upload to TikTok*) starts a 30-minute session in its own TikTok tab of your
+Chrome. It is independent of the Auto Poster and does not change uploading.
+
+- The app opens niche searches (AI automation, Python automation, AI tools, automation scripts, productivity, tech
+  tutorials, ...) or your *For You* feed. **You** watch and scroll – the app never scrolls, watches, likes or follows
+  by itself.
+- From the video lists TikTok loads anyway, the dashboard shows which videos match your niche ("relevant videos").
+- Short comments only (🔥 ❤️ Great Nice Amazing), posted **only after you confirm** – on a listed video or on the
+  video open in your TikTok tab; at least 20 seconds apart, never the same comment twice on one video.
+- Countdown, status (Running / Paused / Completed / Stopped), Pause/Resume and manual stop (switch OFF). The session
+  ends by itself after 30 minutes; closing the warmup tab pauses it. Errors are listed in the card's error log.
+
 ## How it works: two independent workers
 
 The app runs two workers at the same time, each in its own Chrome tab:

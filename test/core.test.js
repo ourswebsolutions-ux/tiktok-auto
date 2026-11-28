@@ -450,3 +450,66 @@ test('generation mode: single <-> multiple switches instantly and is remembered;
   store.close();
 });
 
+
+// ---------- TikTok Warmup (user-controlled assistant) ----------
+test('warmup: 30-minute countdown with pause/resume, completes automatically', async () => {
+  const { Warmup } = require('../src/main/warmup');
+  let t = 1_000_000;
+  const chrome = { newPage: async () => { throw new Error('no browser in test'); } };
+  const w = new Warmup({ chrome, log: quietLog, now: () => t });
+  await w.start();
+  assert.strictEqual(w.state, 'running');
+  assert.strictEqual(w.snapshot().remainingMs, 30 * 60e3);
+  assert.ok(w.snapshot().errors.length > 0, 'browser problems are logged, the session keeps running');
+  t += 10 * 60e3;
+  assert.strictEqual(w.remainingMs(), 20 * 60e3);
+  w.pause();
+  t += 5 * 60e3;
+  assert.strictEqual(w.remainingMs(), 20 * 60e3, 'paused time does not count');
+  await w.resume();
+  t += 20 * 60e3;
+  w.onTick();
+  assert.strictEqual(w.state, 'completed', 'stops by itself after 30 minutes');
+  assert.strictEqual(w.timer, null);
+});
+
+test('warmup: closing the tab pauses the session; manual stop works', async () => {
+  const { Warmup } = require('../src/main/warmup');
+  let t = 0;
+  const w = new Warmup({ chrome: { newPage: async () => { throw new Error('x'); } }, log: quietLog, now: () => t });
+  await w.start();
+  w.page = { isClosed: () => true, off() {} };
+  w.onTick();
+  assert.strictEqual(w.state, 'paused');
+  assert.match(w.message, /tab was closed/);
+  await w.resume();
+  w.stop(false);
+  assert.strictEqual(w.state, 'stopped');
+  assert.strictEqual(w.timer, null);
+});
+
+test('warmup: niche videos are recognised from the lists TikTok loads', () => {
+  const { extractVideos, nicheMatches, Warmup } = require('../src/main/warmup');
+  const json = { item_list: [
+    { id: '1', desc: 'Automate Excel with this Python script #python #automation', author: { uniqueId: 'coder' }, stats: { playCount: 5000 } },
+    { id: '2', desc: 'My cat dancing', author: { uniqueId: 'catlover' } },
+    { id: '3', desc: 'Top 5 AI tools for productivity', author: { uniqueId: 'techie' }, challenges: [{ title: 'aitools' }] },
+  ] };
+  const vids = extractVideos(json, 'Search');
+  assert.strictEqual(vids.length, 3);
+  assert.strictEqual(vids[0].url, 'https://www.tiktok.com/@coder/video/1');
+  assert.ok(nicheMatches(vids[0].desc).includes('python'));
+  assert.deepStrictEqual(nicheMatches(vids[1].desc), []);
+  const w = new Warmup({ chrome: {}, log: quietLog });
+  w.addVideos(vids);
+  assert.strictEqual(w.relevantCount(), 2, 'cat video is not counted as relevant');
+});
+
+test('warmup: comments only with approval, only the short options, never rapid-fire', async () => {
+  const { Warmup } = require('../src/main/warmup');
+  const w = new Warmup({ chrome: {}, log: quietLog });
+  assert.match((await w.comment('current', '🔥', {})).message, /approve/);
+  assert.match((await w.comment('current', 'Check out my page!!!', { approved: true })).message, /short comments/);
+  w.lastCommentAt = Date.now();
+  assert.match((await w.comment('current', 'Nice', { approved: true })).message, /wait/);
+});
