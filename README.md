@@ -205,6 +205,11 @@ The app runs two workers at the same time, each in its own Chrome tab:
 
 - If ChatGPT shows an error ("Something went wrong", "Try again", no image), the app immediately asks it to
   regenerate the image – up to 6 times. Only a real usage-limit message pauses **image generation** (uploads continue).
+- **"No response from ChatGPT. Check your connection."** (ChatGPT's answer stream broke although the internet works –
+  mostly in background tabs that Chrome throttles): the app keeps its ChatGPT tabs running like a visible tab, and when
+  the message still appears it reloads that chat at once (an answer ChatGPT finished meanwhile is picked up), then sends
+  *"Please generate the image anyway…"*. If the connection drops twice in a row it opens a fresh chat with your prompt,
+  and if that also fails the tab is replaced by a brand-new one and the post is retried immediately – no restart needed.
 - Uploads are judged by **activity, not by a fixed time**: while the photo is still uploading (a request in flight or
   data moving, or TikTok's percentage changing) the app keeps waiting – on a slow connection as long as it takes. Only
   when nothing at all has moved for 3 minutes is the upload treated as stalled and retried. The tab is never closed

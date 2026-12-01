@@ -33,7 +33,36 @@ function limitResetDelay(text, now = Date.now()) {
   return Math.min(24 * 3600e3, Math.max(5 * 60 * 1000, t.getTime() - now + 2 * 60 * 1000));
 }
 // ChatGPT-side glitches that should simply be regenerated.
-const TRANSIENT_RE = /something went wrong|an error occurred|error (while )?(generating|creating)|network error|(please )?try again|couldn['’]t (generate|create|finish)|failed to (generate|create)|unable to (generate|create) (the |an |your )?image|too many requests|timed out|is taking longer/i;
+const TRANSIENT_RE = /no response from chatgpt|check your (internet |network )?connection|something went wrong|an error occurred|error (while )?(generating|creating)|network error|(please )?try again|couldn['’]t (generate|create|finish)|failed to (generate|create)|unable to (generate|create) (the |an |your )?image|too many requests|timed out|is taking longer/i;
+
+// ChatGPT lost the live answer stream ("No response from ChatGPT. Check your connection.") although the internet works.
+// This happens mostly in background tabs that Chrome throttles/freezes, or when the page's stream connection goes stale.
+// A reload brings the real result back (that is why a restart fixed it).
+const CONNECTION_RE = /no response from chatgpt|check your (internet |network )?connection|network connection (was )?(lost|interrupted)|connection (was )?(lost|interrupted)|you['’]re offline|lost connection/i;
+
+// Keeps a background ChatGPT tab running like a visible one: Chrome freezes / throttles hidden tabs, which breaks
+// ChatGPT's answer stream. Uses Chrome's own DevTools settings for this tab only (the user's tabs are not touched).
+const awake = new WeakSet();
+async function keepTabAwake(page) {
+  try {
+    if (!awake.has(page)) {
+      awake.add(page);
+      await page.addInitScript(() => {
+        try {
+          Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => 'visible' });
+          Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => false });
+          document.addEventListener('visibilitychange', (e) => e.stopImmediatePropagation(), true);
+          window.addEventListener('freeze', (e) => e.stopImmediatePropagation(), true);
+        } catch (_) { /* ignore */ }
+      });
+    }
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Page.enable').catch(() => {});
+    await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    await cdp.detach().catch(() => {});
+  } catch (_) { /* not critical */ }
+}
 
 async function ensureLoggedIn(page) {
   const loginBtn = page.getByRole('button', { name: /^log in$/i }).or(page.getByRole('link', { name: /^log in$/i }));
@@ -57,6 +86,7 @@ async function dismissOverlays(page) {
 
 // Opens a NEW, empty chat (every post gets its own chat).
 async function openChat(page, opts = {}) {
+  await keepTabAwake(page);
   await gotoSafe(page, CHAT_URL);
   await waitUntil(page, () => visible(page.locator(COMPOSER).filter({ visible: true })), { timeout: 180000, label: 'ChatGPT message box', site: 'ChatGPT', shouldAbort: opts.shouldAbort });
   await sleep(1500);
@@ -114,7 +144,10 @@ async function lastTurn(page) {
     // Assistant side only: the user's own prompt may contain words like "try again".
     let turnText = turn ? turn.innerText : '';
     if (turn) turn.querySelectorAll('[data-user-message-bubble]').forEach((u) => { turnText = turnText.replace(u.innerText, ''); });
-    return { count: turns.length || document.querySelectorAll('[data-message-author-role="assistant"]').length, state, hasBody: !!body, text: body ? body.innerText : '', imageLabel, retryButton, turnText: turnText.slice(-600) };
+    // Toasts / banners outside the chat ("No response from ChatGPT. Check your connection.").
+    const alertText = [...document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="toast" i], [class*="toast" i], [class*="banner" i]')]
+      .map((e) => e.innerText || '').join(' ').slice(0, 600);
+    return { count: turns.length || document.querySelectorAll('[data-message-author-role="assistant"]').length, state, hasBody: !!body, text: body ? body.innerText : '', imageLabel, retryButton, turnText: turnText.slice(-600), alertText };
   });
 }
 
@@ -144,8 +177,79 @@ async function clickRetry(page) {
   return true;
 }
 
+const connLost = (t) => CONNECTION_RE.test(`${t.turnText || ''} ${t.alertText || ''}`) && !t.imageLabel;
+
+// Reloads the chat after a lost connection. The conversation (and an answer ChatGPT finished meanwhile) comes back.
+async function reloadChat(page, shouldAbort) {
+  await keepTabAwake(page);
+  await gotoSafe(page, page.url());
+  await waitUntil(page, () => visible(page.locator(COMPOSER).filter({ visible: true })), { timeout: 180000, label: 'ChatGPT message box', site: 'ChatGPT', shouldAbort });
+  await sleep(3000);
+  await dismissOverlays(page);
+}
+
+// Waits until the current answer is complete (or clearly failed). idleExitMs: ChatGPT is not working and shows
+// nothing at all for that long -> treated as "no response" instead of waiting for the full timeout.
+async function waitForAnswer(page, { timeout = 600000, expectImage = false, imageReady = () => false, shouldAbort, idleExitMs = 90000 } = {}) {
+  let lastSig = '';
+  let stableSince = Date.now();
+  let connSince = 0;
+  return waitUntil(page, async () => {
+    const t = await lastTurn(page);
+    const ready = expectImage && imageReady();
+    const conn = !ready && connLost(t);
+    connSince = conn ? (connSince || Date.now()) : 0;
+    const errorShown = !ready && !t.imageLabel && (conn || t.retryButton || (!t.text.trim() && TRANSIENT_RE.test(t.turnText)));
+    const sig = `${t.text.length}|${t.imageLabel}|${ready}|${errorShown}`;
+    if (sig !== lastSig) { lastSig = sig; stableSince = Date.now(); }
+    // "No response / check your connection": the stream is dead even if the Stop button is still shown.
+    if (conn && Date.now() - connSince > 8000) return { ...t, error: true, connectionError: true };
+    const busy = t.state === 'in_progress' || (await visible(page.locator(STOP)));
+    if (busy) return null;
+    const stableFor = Date.now() - stableSince;
+    if (errorShown && stableFor > 5000) return { ...t, error: true, connectionError: conn }; // ChatGPT error: caller regenerates
+    if (!ready && !t.imageLabel && !t.text.trim() && stableFor > idleExitMs) return { ...t, error: true, connectionError: true, noResponse: true };
+    if (expectImage) {
+      if (ready && stableFor > 3000) return t;
+      // "Image generated" shown but the file is still loading (slow connections): keep waiting.
+      if (!t.imageLabel && t.text && stableFor > 30000) return t; // finished without an image (refusal / "try again" text)
+      return null;
+    }
+    return t.hasBody && t.text.trim() && stableFor > 2500 ? t : null;
+  }, { timeout, interval: 1000, label: expectImage ? 'ChatGPT image generation' : 'ChatGPT answer', site: 'ChatGPT', shouldAbort });
+}
+
 // Sends a message (or, with text = null, presses ChatGPT's Retry button) and waits for the complete answer.
-async function ask(page, text, { timeout = 600000, expectImage = false, imageReady = () => false, shouldAbort } = {}) {
+// A lost connection is repaired on the spot: the chat is reloaded and the answer read again; a text question
+// is sent again if its answer was lost. (Image requests are re-asked by the caller with the "generate anyway" message.)
+async function ask(page, text, opts = {}) {
+  const { expectImage = false, shouldAbort, onProblem = () => {} } = opts;
+  let result = null;
+  for (let round = 0; round < 3; round++) {
+    if (round === 0 || !expectImage) {
+      // eslint-disable-next-line no-await-in-loop
+      result = await sendAndWait(page, round === 0 ? text : (text === null ? FORCE_IMAGE_MESSAGE : text), opts);
+    }
+    if (!result.connectionError) break;
+    onProblem('ChatGPT: "No response / check your connection" - reloading the chat to recover the answer');
+    // eslint-disable-next-line no-await-in-loop
+    await reloadChat(page, shouldAbort);
+    // eslint-disable-next-line no-await-in-loop
+    const after = await waitForAnswer(page, { ...opts, idleExitMs: 20000, timeout: expectImage ? 15 * 60 * 1000 : 5 * 60 * 1000 }).catch(() => null);
+    if (after && !after.error && (expectImage ? (opts.imageReady && opts.imageReady()) || after.imageLabel : after.text.trim())) { result = after; break; }
+    result = { ...(after || result), error: true, connectionError: true, retryButton: false };
+    if (expectImage) break; // the caller sends the "Please generate the image anyway" message right away
+  }
+  const shown = `${result.text} ${result.turnText || ''}`;
+  if (LIMIT_RE.test(shown)) {
+    throw new RateLimitError(`ChatGPT image/usage limit reached: ${shown.replace(/\s+/g, ' ').trim().slice(0, 160)}`, limitResetDelay(shown));
+  }
+  if (!result.error && !expectImage && TRANSIENT_RE.test(result.text) && result.text.length < 300) result.error = true;
+  return result;
+}
+
+async function sendAndWait(page, text, opts) {
+  const { shouldAbort } = opts;
   const before = await lastTurn(page);
   if (text === null && (await clickRetry(page))) {
     before.count = -1; // the answer is replaced in place, the turn count does not grow
@@ -164,39 +268,21 @@ async function ask(page, text, { timeout = 600000, expectImage = false, imageRea
       await page.keyboard.press('Enter');
     }
   }
-  // Wait for the answer to start.
-  await waitUntil(page, async () => {
+  // Wait for the answer to start (or for ChatGPT's "No response" error).
+  let connSince = 0;
+  const started = await waitUntil(page, async () => {
     const t = await lastTurn(page);
+    if (connLost(t)) { connSince = connSince || Date.now(); if (Date.now() - connSince > 5000) return 'lost'; } else connSince = 0;
     return t.count > before.count || (t.state === 'in_progress') || (await visible(page.locator(STOP)));
-  }, { timeout: 180000, label: 'ChatGPT to start answering', site: 'ChatGPT', shouldAbort });
-
-  let lastSig = '';
-  let stableSince = Date.now();
-  const result = await waitUntil(page, async () => {
+  }, { timeout: 180000, label: 'ChatGPT to start answering', site: 'ChatGPT', shouldAbort }).catch((e) => {
+    if (e instanceof UiError) return 'lost'; // never started: handled like a lost connection (reload + retry)
+    throw e;
+  });
+  if (started === 'lost') {
     const t = await lastTurn(page);
-    const ready = expectImage && imageReady();
-    const errorShown = !ready && !t.imageLabel && (t.retryButton || (!t.text.trim() && TRANSIENT_RE.test(t.turnText)));
-    const sig = `${t.text.length}|${t.imageLabel}|${ready}|${errorShown}`;
-    if (sig !== lastSig) { lastSig = sig; stableSince = Date.now(); }
-    const busy = t.state === 'in_progress' || (await visible(page.locator(STOP)));
-    if (busy) return null;
-    const stableFor = Date.now() - stableSince;
-    if (errorShown && stableFor > 5000) return { ...t, error: true }; // ChatGPT error: caller regenerates
-    if (expectImage) {
-      if (ready && stableFor > 3000) return t;
-      // "Image generated" shown but the file is still loading (slow connections): keep waiting.
-      if (!t.imageLabel && t.text && stableFor > 30000) return t; // finished without an image (refusal / "try again" text)
-      return null;
-    }
-    return t.hasBody && t.text.trim() && stableFor > 2500 ? t : null;
-  }, { timeout, interval: 1000, label: expectImage ? 'ChatGPT image generation' : 'ChatGPT answer', site: 'ChatGPT', shouldAbort });
-
-  const shown = `${result.text} ${result.turnText || ''}`;
-  if (LIMIT_RE.test(shown)) {
-    throw new RateLimitError(`ChatGPT image/usage limit reached: ${shown.replace(/\s+/g, ' ').trim().slice(0, 160)}`, limitResetDelay(shown));
+    return { ...t, error: true, connectionError: true, retryButton: false };
   }
-  if (!result.error && !expectImage && TRANSIENT_RE.test(result.text) && result.text.length < 300) result.error = true;
-  return result;
+  return waitForAnswer(page, opts);
 }
 
 function extractJson(text) {
@@ -287,7 +373,7 @@ const GENERATED_IMAGE_URL = /\/backend-api\/estuary\/content\?id=file_|files\.oa
 
 // Sends `message` exactly as given and waits for a generated image. Returns { image, text }, image = null if none.
 // The image bytes come from the response the ChatGPT page itself loads to display the picture.
-async function sendAndCaptureImage(page, message, { shouldAbort } = {}) {
+async function sendAndCaptureImage(page, message, { shouldAbort, onProblem } = {}) {
   const captured = [];
   const onResponse = async (r) => {
     if (!GENERATED_IMAGE_URL.test(r.url()) || !/^image\//.test(r.headers()['content-type'] || '')) return;
@@ -300,7 +386,7 @@ async function sendAndCaptureImage(page, message, { shouldAbort } = {}) {
   page.on('response', onResponse);
   let result;
   try {
-    result = await ask(page, message, { expectImage: true, imageReady: () => captured.length > 0, timeout: 20 * 60 * 1000, shouldAbort });
+    result = await ask(page, message, { expectImage: true, imageReady: () => captured.length > 0, timeout: 20 * 60 * 1000, shouldAbort, onProblem });
   } finally {
     page.off('response', onResponse);
   }
@@ -324,7 +410,14 @@ async function sendAndCaptureImage(page, message, { shouldAbort } = {}) {
       if (size && size.w >= 512) best = { body, size };
     }
   }
-  return { image: best, text: result.text, retryButton: !!result.retryButton, error: !!result.error || (!best && TRANSIENT_RE.test(`${result.text} ${result.turnText || ''}`)) };
+  return {
+    image: best,
+    text: result.text,
+    // After a lost connection the "Please generate the image anyway" message is sent (not ChatGPT's Retry button).
+    retryButton: !!result.retryButton && !result.connectionError,
+    connectionError: !best && !!result.connectionError,
+    error: !!result.error || (!best && TRANSIENT_RE.test(`${result.text} ${result.turnText || ''}`)),
+  };
 }
 
 function saveImage(best, fileBase) {
@@ -347,25 +440,36 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
   let img = null;
   let lastProblem = '';
   let retryButton = false;
+  let connErrors = 0; // "No response from ChatGPT" in a row
+  const onProblem = (m) => log.warn(m);
   for (let attempt = 0; attempt < 6 && !img; attempt++) {
     // First the prompt exactly as written. If no image comes back: regenerate - with ChatGPT's own Retry button
     // when it shows one, otherwise by asking for it - and check again whether an image was created.
-    const message = attempt === 0 ? userPrompt : (retryButton ? null : FORCE_IMAGE_MESSAGE);
+    // After the connection was lost twice in a row the chat itself is replaced by a fresh one (like a restart).
+    const freshChat = connErrors >= 2;
+    const message = attempt === 0 || freshChat ? userPrompt : (retryButton ? null : FORCE_IMAGE_MESSAGE);
     if (attempt === 0) log.info(`Sending your prompt to ${d.name} exactly as written`);
-    else log.warn(`No image (${lastProblem || 'no image in the reply'}) - ${retryButton ? `pressing ${d.name} Retry` : `asking ${d.name} to regenerate the image`} (attempt ${attempt + 1}/6)`);
+    else if (freshChat) log.warn(`${d.name} connection keeps dropping - opening a fresh chat and sending your prompt again (attempt ${attempt + 1}/6)`);
+    else log.warn(`No image (${lastProblem || 'no image in the reply'}) - ${retryButton ? `pressing ${d.name} Retry` : `sending "${FORCE_IMAGE_MESSAGE.slice(0, 40)}..."`} (attempt ${attempt + 1}/6)`);
+    if (freshChat) {
+      connErrors = 0;
+      // eslint-disable-next-line no-await-in-loop
+      await d.openChat(page, { shouldAbort });
+    }
     if (attempt > 0) {
       // eslint-disable-next-line no-await-in-loop
-      await sleep(attempt * 5000);
+      await sleep(Math.min(attempt * 3000, 10000));
     }
     // eslint-disable-next-line no-await-in-loop
-    const r = await d.sendAndCaptureImage(page, message, { shouldAbort });
-    lastProblem = r.error ? `${d.name} showed an error` : r.text.replace(/\s+/g, ' ').trim().slice(0, 80);
+    const r = await d.sendAndCaptureImage(page, message, { shouldAbort, onProblem });
+    connErrors = r.connectionError ? connErrors + 1 : 0;
+    lastProblem = r.connectionError ? `"No response from ${d.name}" (connection to the chat lost)` : r.error ? `${d.name} showed an error` : r.text.replace(/\s+/g, ' ').trim().slice(0, 80);
     retryButton = r.retryButton;
     if (r.image) {
       if (isDuplicateImage && isDuplicateImage(r.image.body)) {
         log.warn('Image is identical to an earlier post; asking for a new one.');
         // eslint-disable-next-line no-await-in-loop
-        const again = await d.sendAndCaptureImage(page, 'This exact image was already posted. Create a new, different image following my instructions above exactly.', { shouldAbort });
+        const again = await d.sendAndCaptureImage(page, 'This exact image was already posted. Create a new, different image following my instructions above exactly.', { shouldAbort, onProblem });
         if (again.image && !isDuplicateImage(again.image.body)) img = again.image;
         else throw new UiError(`${d.name} returned an image that was already posted`);
       } else {
@@ -375,11 +479,15 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
     // No image (text answer, refusal or error): the next round asks for the actual image with a new concept.
     // Only a real image file counts - text is never saved as an image.
   }
-  if (!img) throw new UiError(`${d.name} did not create an image after 6 tries (${lastProblem})`);
+  if (!img) {
+    const err = new UiError(`${d.name} did not create an image after 6 tries (${lastProblem})`);
+    if (connErrors) err.chatConnection = true; // the worker opens a brand-new tab for the next try
+    throw err;
+  }
   let saved = saveImage(img, fileBase);
   log.info(`Image saved: ${saved.file} (${saved.width}x${saved.height})`);
 
-  let reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort });
+  let reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort, onProblem });
   let newImageAsked = false;
   for (let i = 0; i < 4; i++) {
     let details = null;
@@ -397,16 +505,16 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
       // Same concept as an earlier post: get a different image (same instructions), then new details.
       newImageAsked = true;
       // eslint-disable-next-line no-await-in-loop
-      const again = await d.sendAndCaptureImage(page, 'This is too similar to something I already posted. Create a new, clearly different image following my original instructions above exactly.', { shouldAbort });
+      const again = await d.sendAndCaptureImage(page, 'This is too similar to something I already posted. Create a new, clearly different image following my original instructions above exactly.', { shouldAbort, onProblem });
       if (!again.image) throw new UiError(`${d.name} did not create a replacement image`);
       fs.rmSync(saved.file, { force: true });
       saved = saveImage(again.image, fileBase);
       // eslint-disable-next-line no-await-in-loop
-      reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort });
+      reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort, onProblem });
       continue;
     }
     // eslint-disable-next-line no-await-in-loop
-    reply = await d.ask(page, `That does not work: ${problem}. Write different details for the same image. Reply with ONLY the JSON object in a \`\`\`json code block, same keys as before.`, { shouldAbort });
+    reply = await d.ask(page, `That does not work: ${problem}. Write different details for the same image. Reply with ONLY the JSON object in a \`\`\`json code block, same keys as before.`, { shouldAbort, onProblem });
   }
   throw new UiError(`${d.name} kept returning invalid or repeated post details`);
 }
@@ -464,4 +572,4 @@ async function askPostingTimes(page, { days, qty, niche, shouldAbort }) {
   return { days: out, reason: String(json.reason || '').slice(0, 200) };
 }
 
-module.exports = { askPostingTimes, normalizeTimes, FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };
+module.exports = { ask, CONNECTION_RE, askPostingTimes, normalizeTimes, FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };

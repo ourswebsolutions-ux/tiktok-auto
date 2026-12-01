@@ -782,3 +782,93 @@ test('delete all generated images: files + pending posts gone, TikTok history ke
   assert.deepStrictEqual(fs.readdirSync(exp), ['my-own-file.txt'], 'only the app\'s export files deleted');
   store.close();
 });
+
+// Fake ChatGPT tab: `state()` returns what lastTurn() would read from the page.
+function fakeChatPage(state) {
+  const calls = { goto: [], typed: [] };
+  let url = 'https://chatgpt.com/c/abc';
+  const loc = (sel) => {
+    const l = {
+      first: () => l, last: () => l, filter: () => l, or: () => l, getByRole: () => l,
+      isVisible: async () => /ProseMirror/.test(sel) || (/Send/.test(sel)),
+      isEnabled: async () => true,
+      click: async () => {},
+      innerText: async () => calls.typed[calls.typed.length - 1] || '',
+    };
+    return l;
+  };
+  const page = {
+    calls,
+    isClosed: () => false,
+    url: () => url,
+    title: async () => 'ChatGPT',
+    goto: async (u) => { calls.goto.push(u); url = u; },
+    locator: loc,
+    getByRole: () => loc('role'),
+    evaluate: async () => state(calls),
+    keyboard: { press: async () => {}, insertText: async (t) => { calls.typed.push(t); } },
+    addInitScript: async () => {},
+    context: () => ({ newCDPSession: async () => ({ send: async () => {}, detach: async () => {} }) }),
+    on() {}, off() {},
+  };
+  return page;
+}
+const turn = (o) => ({ count: 1, state: 'complete', hasBody: true, text: '', imageLabel: false, retryButton: false, turnText: '', alertText: '', ...o });
+
+test('"No response from ChatGPT. Check your connection." - chat reloaded and the answer recovered automatically', { timeout: 60000 }, async () => {
+  const { ask, CONNECTION_RE } = require('../src/main/automation/chatgpt');
+  assert.ok(CONNECTION_RE.test('No response from ChatGPT. Check your connection.'));
+  const problems = [];
+  const page = fakeChatPage((calls) => {
+    if (!calls.typed.length) return turn({ count: 0 });
+    // Before the reload ChatGPT shows its connection error; after the reload the real answer is there.
+    if (!calls.goto.length) return turn({ count: 2, text: '', alertText: 'No response from ChatGPT. Check your connection.', retryButton: true });
+    return turn({ count: 2, text: '{"ok": true}' });
+  });
+  const r = await ask(page, 'hello', { onProblem: (m) => problems.push(m) });
+  assert.deepStrictEqual(page.calls.goto, ['https://chatgpt.com/c/abc'], 'the same chat is reloaded (not a restart of the app)');
+  assert.strictEqual(r.text, '{"ok": true}');
+  assert.ok(!r.error);
+  assert.strictEqual(problems.length, 1);
+});
+
+test('image: after "No response" the "generate anyway" message is sent; repeated drops get a fresh chat; the tab is replaced', { timeout: 60000 }, async () => {
+  const { generatePostWith, FORCE_IMAGE_MESSAGE } = require('../src/main/automation/chatgpt');
+  const sent = [];
+  let chats = 0;
+  const png = Buffer.alloc(40); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(1024, 16); png.writeUInt32BE(1024, 20);
+  const replies = [
+    { connectionError: true, error: true, retryButton: false, text: '' },
+    { connectionError: true, error: true, retryButton: false, text: '' },
+    { image: { body: png, size: { w: 1024, h: 1024 } }, text: '' },
+  ];
+  const d = {
+    name: 'ChatGPT',
+    openChat: async () => { chats++; },
+    sendAndCaptureImage: async (_p, msg) => { sent.push(msg); return replies.shift(); },
+    ask: async () => ({ text: '```json\n{"idea":"a sunrise","title":"Rise","caption":"New day","hashtags":["#a1","#b2","#c3"],"music_keywords":["calm"],"topic_keywords":["sun"]}\n```' }),
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tap-img-'));
+  const res = await generatePostWith(d, {}, { userPrompt: 'MY PROMPT', recent: [], isDuplicate: () => null, fileBase: path.join(dir, 'p'), log: quietLog });
+  assert.deepStrictEqual(sent, ['MY PROMPT', FORCE_IMAGE_MESSAGE, 'MY PROMPT'], 'prompt -> "generate anyway" -> fresh chat with the prompt');
+  assert.strictEqual(chats, 2, 'a fresh chat was opened after the connection dropped twice');
+  assert.ok(fs.existsSync(res.image.file));
+
+  // If it still fails, the worker drops that tab and retries at once in a brand-new tab (what a restart did).
+  const { UiError } = require('../src/main/automation/util');
+  const store = new Store(tmpDb());
+  const engine = makeEngine(store);
+  let closed = 0;
+  engine.chrome.closePage = async () => { closed++; };
+  engine.workers['gen-0'] = { name: 'ChatGPT tab 1', page: { isClosed: () => false }, cooldownUntil: 0 };
+  const g = store.createPost(dayKey(), Date.now() + 7200e3);
+  store.updatePost(g, { status: 'generating', gen_attempts: 3 });
+  const err = new UiError('ChatGPT did not create an image after 6 tries ("No response from ChatGPT" (connection to the chat lost))');
+  err.chatConnection = true;
+  engine.runGenWorker = () => {};
+  await engine.handleError('gen-0', g, err, null, quietLog);
+  assert.strictEqual(closed, 1);
+  assert.strictEqual(engine.workers['gen-0'].page, null);
+  assert.ok(store.getPost(g).next_try_at <= Date.now() + 1000, 'retried immediately');
+  store.close();
+});

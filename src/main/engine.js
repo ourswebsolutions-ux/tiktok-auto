@@ -671,8 +671,15 @@ class Engine extends EventEmitter {
       this.notify(`${this.ai().name} image limit reached`, `Image generation continues automatically at ${new Date(now + e.retryAfterMs).toTimeString().slice(0, 5)}.`);
       return false;
     }
+    // ChatGPT lost its connection in this tab ("No response from ChatGPT"): the tab is replaced by a brand-new one
+    // (what a restart did) and the post is retried right away.
+    const chatConn = gen && (e.chatConnection || /no response from chatgpt|connection to the chat lost/i.test(e.message));
+    if (chatConn && this.workers[key] && this.workers[key].page) {
+      await this.chrome.closePage(this.workers[key].page);
+      this.workers[key].page = null;
+    }
     // Recoverable: retried on its own timer (at once, then 15 s, 30 s, max 1 min); other posts continue meanwhile.
-    const delay = retryDelayMs(attempts);
+    const delay = chatConn ? 0 : retryDelayMs(attempts);
     this.store.updatePost(id, { status: back, next_try_at: now + delay, error: msg });
     if (gen && this.workers[key]) {
       // This tab pauses briefly (the others continue) and then retries in the same tab.
