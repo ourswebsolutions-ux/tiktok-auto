@@ -743,8 +743,8 @@ class Engine extends EventEmitter {
     }
   }
 
-  // One ZIP with every generated post that still has its image: the image as PNG plus its caption/hashtags (.txt)
-  // and details (.json), named by posting date. Saved in the export folder.
+  // One ZIP with ONLY the PNG images of every generated post that still has its image (no text/json files),
+  // named by posting date. Saved in the export folder.
   exportZip({ now = new Date() } = {}) {
     if (!this.dirs.export) return { ok: false, message: 'No export folder' };
     const statuses = ['ready', 'uploading', 'posting', 'failed', 'missed', 'scheduled', 'generating', 'tiktok_scheduled', 'published', 'unverified'];
@@ -752,34 +752,24 @@ class Engine extends EventEmitter {
     if (!posts.length) return { ok: false, message: 'There are no generated images to export yet.' };
     const entries = [];
     let converted = 0;
-    let notPng = 0;
+    let skipped = 0;
     for (const p of posts) {
       const when = new Date(p.slot_at || p.scheduled_at);
       const stamp = `${dayKey(when)}_${String(when.getHours()).padStart(2, '0')}${String(when.getMinutes()).padStart(2, '0')}`;
-      const base = `${stamp}_post-${p.id}`;
       let img = fs.readFileSync(p.image_path);
-      let ext = 'png';
       if (!isPng(img)) {
         const png = convertWithElectron(img);
-        if (png) { img = png; converted++; } else { ext = imageType(img) || path.extname(p.image_path).slice(1) || 'img'; notPng++; }
+        if (!png) { skipped++; continue; } // only PNG files go into the ZIP
+        img = png; converted++;
       }
-      const hashtags = (() => { try { return p.hashtags ? JSON.parse(p.hashtags) : []; } catch (_) { return []; } })();
-      const status = { published: 'published', tiktok_scheduled: 'scheduled on TikTok' }[p.status] || 'not on TikTok yet';
-      entries.push({ name: `${base}.${ext}`, data: img });
-      entries.push({ name: `${base}.txt`, data: `${p.title || ''}\n\n${p.caption || ''}\n\n${hashtags.join(' ')}\n\nPosting date: ${when.toLocaleString()}\nStatus: ${status}\n` });
-      entries.push({
-        name: `${base}.json`,
-        data: JSON.stringify({
-          id: p.id, postingDate: when.toISOString(), postingDateLocal: when.toLocaleString(), status, title: p.title, caption: p.caption,
-          hashtags, idea: p.idea, prompt: p.prompt_text, image: `${base}.${ext}`, tiktokAccount: p.tiktok_account || null,
-        }, null, 2),
-      });
+      entries.push({ name: `${stamp}_post-${p.id}.png`, data: img });
     }
+    if (!entries.length) return { ok: false, message: 'No image could be exported as PNG.' };
     fs.mkdirSync(this.dirs.export, { recursive: true });
     const stamp = `${dayKey(now)}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-    const file = writeZip(path.join(this.dirs.export, `TikTok-Posts_${stamp}.zip`), entries);
-    this.log.info(`Exported ${posts.length} posts as ZIP (PNG images): ${file}${notPng ? ` - ${notPng} image(s) could not be converted to PNG and were kept as they are` : ''}`);
-    return { ok: true, file, count: posts.length, converted, notPng };
+    const file = writeZip(path.join(this.dirs.export, `TikTok-Images_${stamp}.zip`), entries);
+    this.log.info(`Exported ${entries.length} PNG images as ZIP: ${file}${skipped ? ` - ${skipped} image(s) could not be converted to PNG and were left out` : ''}`);
+    return { ok: true, file, count: entries.length, converted, skipped };
   }
 
   duplicateReason(c, recent, postId) {

@@ -895,7 +895,7 @@ function readZip(file) {
   return out;
 }
 
-test('export all as ZIP: every generated image as PNG with its caption + hashtags; removed posts left out', async () => {
+test('export all as ZIP: only the PNG images of every generated post; removed posts left out', async () => {
   const { toPng } = require('../src/main/png');
   const png = Buffer.alloc(64); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(0x0d0a1a0a, 4); png.writeUInt32BE(1024, 16); png.writeUInt32BE(1024, 20);
   assert.strictEqual(await toPng(png, null), png, 'PNG stays as it is');
@@ -924,11 +924,10 @@ test('export all as ZIP: every generated image as PNG with its caption + hashtag
   assert.strictEqual(r.count, 2);
   const files = readZip(r.file);
   const names = Object.keys(files);
-  assert.strictEqual(names.filter((n) => n.endsWith('.png')).length, 2, 'images are PNG');
+  assert.strictEqual(names.length, 2, 'only the images - no .txt / .json');
+  assert.ok(names.every((n) => n.endsWith('.png')), 'only PNG files');
   assert.ok(names.some((n) => n.includes(`post-${ready}.png`)) && names.some((n) => n.includes(`post-${pub}.png`)));
   assert.ok(!names.some((n) => n.includes(`post-${gone}.`)), 'removed posts are not exported');
-  const txt = files[names.find((n) => n.endsWith(`post-${ready}.txt`))].toString();
-  assert.ok(txt.includes(`Caption ${ready}`) && txt.includes('#a #b'));
   assert.ok(files[names.find((n) => n.endsWith(`post-${ready}.png`))].equals(png));
   store.close();
 });

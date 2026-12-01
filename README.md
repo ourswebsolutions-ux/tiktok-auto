@@ -145,9 +145,8 @@ posting times are the same in both modes, and automation runs continuously until
 - **Export folder:** every generated post is saved to *Documents/TikTok Auto Poster Export* – the image plus a
   `.txt` and `.json` with title, caption, hashtags, posting date and prompt (*Open export folder* on the dashboard).
 - **Always PNG:** every image is saved as a PNG (if ChatGPT ever delivers a JPEG/WEBP it is converted first).
-- **Export all as ZIP (PNG):** one click packs every generated post that still has its image – PNG image + `.txt`
-  (title, caption, hashtags, posting date, status) + `.json` – into `TikTok-Posts_<date>_<time>.zip` in the export
-  folder, and shows the file. Removed posts are left out.
+- **Export all as ZIP (PNG):** one click packs the images of every generated post – **only the PNG files**, no text or
+  JSON – into `TikTok-Images_<date>_<time>.zip` in the export folder, and shows the file. Removed posts are left out.
 - **No upload limit in the app:** with *Auto upload* ON every ready post is uploaded (TikTok-Based: within
   TikTok's 10-day scheduling window). If TikTok itself refuses a post (for example its own limit), the app simply
   keeps retrying it.

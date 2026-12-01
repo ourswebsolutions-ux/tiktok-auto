@@ -565,12 +565,12 @@ export default function App() {
             <button
               className="btn small primary"
               disabled={zipBusy}
-              title="All generated images as PNG, with caption + hashtags, in one ZIP file"
+              title="All generated images as PNG files in one ZIP"
               onClick={async () => {
                 setZipBusy(true);
                 try {
                   const r = await api.exportZip();
-                  setZipMsg(r.ok ? `ZIP saved: ${r.count} posts (PNG) - ${r.file}` : r.message);
+                  setZipMsg(r.ok ? `ZIP saved: ${r.count} PNG images - ${r.file}` : r.message);
                 } finally { setZipBusy(false); }
               }}
             >{zipBusy ? 'Creating ZIP…' : 'Export all as ZIP (PNG)'}</button>
