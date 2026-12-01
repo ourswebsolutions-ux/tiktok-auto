@@ -680,7 +680,8 @@ test('daily posting times from ChatGPT: asked once for upcoming days, posts move
   store.setSetting('scheduling_mode', 'tiktok');
   store.setSetting('upload_enabled', '1');
   const engine = new (require('../src/main/engine').Engine)({ store, chrome: { isConnected: () => true, newPage: async () => ({ isClosed: () => false }), closePage: async () => {} }, dirs: {}, log: quietLog });
-  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); const day = dayKey(tomorrow);
+  // Two days ahead: the test must not depend on the time of day or the computer's timezone vs PKT.
+  const ahead = new Date(); ahead.setHours(12, 0, 0, 0); ahead.setDate(ahead.getDate() + 2); const day = dayKey(ahead);
   const p1 = store.createPost(day, pktTime(day, '03:00'));
   const p2 = store.createPost(day, pktTime(day, '04:00'));
   store.updatePost(p2, { status: 'ready', caption: 'x', image_path: __filename });
