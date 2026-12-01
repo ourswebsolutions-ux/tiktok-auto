@@ -97,7 +97,9 @@ caption, hashtags and music keywords are written for that image. ChatGPT's image
   ChatGPT posts and posts already on TikTok are not touched.
 - **Reset for New TikTok Account:** log in to the new account in Chrome first. The app reads which account is logged
   in, refuses if it is still the previous one, and after your confirmation queues every post that was on the previous
-  account again for the new account (re-planned from now). The previous account's history is kept (and no longer
+  account again for the new account and starts right away: the first post is published immediately, the rest are
+  scheduled from today at the daily quantity (posts of the previous account no longer count), and *Auto upload* is
+  switched on (or the automation cycle takes over if it is running). The previous account's history is kept (and no longer
   counted), generated images and settings are kept.
 - **Ask ChatGPT every day** (on by default): before a day's posts are scheduled, the app asks ChatGPT for that
   date's best posting times for your daily quantity (audience in Pakistan, PKT, weekday, your niche) - one request for

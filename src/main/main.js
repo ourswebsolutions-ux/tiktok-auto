@@ -145,7 +145,11 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('post:remove', (_e, id) => engine.removePost(Number(id)));
     ipcMain.handle('gemini:remove', () => engine.removeGeminiPosts());
     ipcMain.handle('account:detect', () => engine.detectAccount());
-    ipcMain.handle('account:reset', (_e, name) => engine.resetForNewAccount(name));
+    ipcMain.handle('account:reset', async (_e, name) => {
+      const r = engine.resetForNewAccount(name);
+      if (r.ok) await engine.startAfterReset(); // publishing for the new account starts right away
+      return r;
+    });
     ipcMain.handle('times:recommend', () => engine.recommendPostingTimes());
     ipcMain.handle('times:chatgpt', (_e, on) => engine.setTimesFromChatGPT(!!on));
     ipcMain.handle('times:apply', (_e, times, source) => engine.applyPostingTimes(times, source));

@@ -325,7 +325,7 @@ class Engine extends EventEmitter {
       date.setDate(date.getDate() + i);
       const day = dayKey(date);
       const posts = this.store.postsForDay(day);
-      const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
+      const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status) && this.countsForAccount(p));
       const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
       for (const id of plan.remove) this.store.deletePost(id);
       for (const t of plan.add) this.store.createPost(day, t);
@@ -530,7 +530,7 @@ class Engine extends EventEmitter {
       }
       if (!tiktokMode) {
         // Software-based: never publish posts back-to-back (e.g. after the computer was asleep).
-        const last = this.store.lastPublishActivity();
+        const last = this.store.lastPublishActivity(this.currentAccount());
         if (now - last < MIN_GAP_MS) {
           this.setWorker('upload', { state: 'waiting', postId: null, text: `Keeping a gap between posts - next at ${new Date(last + MIN_GAP_MS).toTimeString().slice(0, 5)}` });
           return null;
@@ -550,7 +550,7 @@ class Engine extends EventEmitter {
       return;
     }
     // Daily cap guard (never more than the target per day) - the generated image is kept for tomorrow.
-    const done = this.store.postsForDay(post.day).filter((x) => ['posting', 'published', 'tiktok_scheduled'].includes(x.status)).length;
+    const done = this.store.postsForDay(post.day).filter((x) => ['posting', 'published', 'tiktok_scheduled'].includes(x.status) && this.countsForAccount(x)).length;
     if (done >= this.dailyQuantity()) {
       const tomorrow = (post.slot_at || post.scheduled_at) + 24 * 3600e3;
       this.store.updatePost(id, { day: dayKey(new Date(tomorrow)), slot_at: tomorrow, scheduled_at: tomorrow, step: 'Daily target reached - moved to tomorrow' });
@@ -704,7 +704,7 @@ class Engine extends EventEmitter {
     if (base.getTime() - now > MAX_QUEUE_DAYS * 86400e3) return false;
     const day = dayKey(base);
     const posts = this.store.postsForDay(day);
-    const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
+    const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status) && this.countsForAccount(p));
     const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
     for (const t of plan.add) this.store.createPost(day, t);
     if (plan.add.length) this.log.info(`Queue: planned ${plan.add.length} posts for ${day} (continuous generation).`);
@@ -826,25 +826,42 @@ class Engine extends EventEmitter {
     // time, in the original order, with the daily quantity per day.
     for (const p of this.store.postsWithStatus(['scheduled'])) if (!p.caption) this.store.deletePost(p.id);
     const pending = this.store.postsWithStatus(['ready']);
-    const slots = this.allocateSlots(posted.length + pending.length);
-    let k = 0;
-    for (const p of pending) { const t = slots[k++]; this.store.updatePost(p.id, { day: dayKey(new Date(t)), slot_at: t, scheduled_at: t, next_try_at: 0, error: null, attempts: 0 }); }
-    for (const p of posted) { const t = slots[k++]; this.store.clonePostContent(p, { day: dayKey(new Date(t)), slot: t, account: name }); }
+    // The new account counts from here on (the old account's posts no longer fill today's quantity).
     this.store.setSetting('tiktok_account', name);
     this.store.setSetting('capacity_full_at', '0');
+    // Starts right away: the first post is published now, the rest are scheduled from today on.
+    const now = Date.now();
+    const total = posted.length + pending.length;
+    const slots = total ? [now, ...this.allocateSlots(total - 1, [now])] : [];
+    let k = 0;
+    for (const p of posted) { const t = slots[k++]; this.store.clonePostContent(p, { day: dayKey(new Date(t)), slot: t, account: name }); }
+    for (const p of pending) { const t = slots[k++]; this.store.updatePost(p.id, { day: dayKey(new Date(t)), slot_at: t, scheduled_at: t, next_try_at: 0, error: null, attempts: 0 }); }
     this.log.info(`Reset for new TikTok account @${name}: ${posted.length} post(s) of @${oldAccount} queued again, ${pending.length} pending post(s) re-planned. Images kept.`);
     this.emit('change');
     return { ok: true, account: name, requeued: posted.length, pending: pending.length };
   }
 
+  // After a reset: start publishing for the new account right away (the cycle takes over if it is running).
+  async startAfterReset() {
+    if (this.cycleState() === 'running') return this.cycleStep(true);
+    return this.setUpload(true);
+  }
+
+  // Posts on TikTok belong to the account they were posted to; everything not on TikTok yet counts for the current one.
+  countsForAccount(p, account = this.currentAccount()) {
+    if (!['posting', 'unverified', 'published', 'tiktok_scheduled'].includes(p.status)) return true;
+    return (p.tiktok_account || 'default') === account;
+  }
+
   // Next free posting times from now: daily quantity per day, using the confirmed posting times if set.
-  allocateSlots(count) {
+  allocateSlots(count, extraTaken = []) {
     const out = [];
     const now = Date.now();
     for (let i = 0; out.length < count && i < 400; i++) {
       const date = new Date(now); date.setHours(12, 0, 0, 0); date.setDate(date.getDate() + i);
       const day = dayKey(date);
-      const active = this.store.postsForDay(day).filter((p) => ACTIVE_STATUSES.includes(p.status) && p.status !== 'ready');
+      const active = this.store.postsForDay(day).filter((p) => ACTIVE_STATUSES.includes(p.status) && p.status !== 'ready' && this.countsForAccount(p))
+        .concat(i === 0 ? extraTaken.map((t) => ({ status: 'ready', scheduled_at: t, slot_at: t })) : []);
       const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: 0, now, fixedTimes: this.postingTimesFor(day) });
       out.push(...plan.add.slice(0, count - out.length));
     }
@@ -965,7 +982,7 @@ class Engine extends EventEmitter {
     const posts = this.store.postsForDay(day)
       .filter((p) => ['scheduled', 'ready'].includes(p.status) && (p.slot_at || p.scheduled_at) > now)
       .sort((a, b) => (a.slot_at || a.scheduled_at) - (b.slot_at || b.scheduled_at));
-    const taken = this.store.postsForDay(day).filter((p) => ['uploading', 'posting', 'tiktok_scheduled', 'published'].includes(p.status)).map((p) => p.slot_at || p.scheduled_at);
+    const taken = this.store.postsForDay(day).filter((p) => ['uploading', 'posting', 'tiktok_scheduled', 'published'].includes(p.status) && this.countsForAccount(p)).map((p) => p.slot_at || p.scheduled_at);
     const free = slots.filter((t) => !taken.some((x) => Math.abs(x - t) < 15 * 60 * 1000));
     posts.forEach((p, k) => { if (free[k]) this.store.updatePost(p.id, { slot_at: free[k], scheduled_at: free[k] }); });
   }

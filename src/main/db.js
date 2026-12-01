@@ -300,10 +300,10 @@ class Store {
     return out;
   }
 
-  lastPublishActivity() {
+  lastPublishActivity(account = 'default') {
     const row = this.db.prepare(
-      'SELECT MAX(COALESCE(published_at, updated_at)) AS t FROM posts WHERE status IN (\'posting\', \'unverified\', \'published\')',
-    ).get();
+      `SELECT MAX(COALESCE(published_at, updated_at)) AS t FROM posts WHERE status IN ('posting', 'unverified', 'published') AND ${ACCOUNT} = ?`,
+    ).get(account);
     return row && row.t ? row.t : 0;
   }
 

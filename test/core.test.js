@@ -579,7 +579,7 @@ test('reset for a new TikTok account: content queued again, images kept, old his
   assert.strictEqual(store.getPost(pub).status, 'published', 'previous account history kept');
   const clones = store.postsWithStatus(['ready']);
   assert.strictEqual(clones.length, 2);
-  assert.ok(clones.every((p) => (p.slot_at || p.scheduled_at) > now), 'scheduled again from now');
+  assert.ok(clones.every((p) => (p.slot_at || p.scheduled_at) >= now), 'scheduled again from now');
   assert.ok(fs.existsSync(img), 'generated images are not deleted');
   assert.strictEqual(store.stats(dayKey(), 'newaccount').totalPublished, 0, 'new account starts with a clean history');
   assert.strictEqual(store.stats(dayKey(), 'default').totalPublished, 1);
@@ -713,3 +713,35 @@ test('daily posting times from ChatGPT: asked once for upcoming days, posts move
   } finally { chatgptMod.askPostingTimes = original; }
   store.close();
 });
+
+test('reset (your case): old account already posted today - the new account starts NOW and is not blocked by the old posts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs2-'));
+  const store = new Store(tmpDb());
+  store.setSetting('daily_quantity', '3');
+  const engine = makeEngine(store);
+  const now = Date.now();
+  const today = dayKey();
+  for (let i = 0; i < 3; i++) {
+    const id = store.createPost(today, now - (i + 1) * 3600e3);
+    store.updatePost(id, { status: 'published', caption: `old ${i}`, caption_key: `k${i}`, image_path: pngFile(dir, `o${i}.png`), published_at: now - (i + 1) * 3600e3 });
+  }
+  const sched = store.createPost(today, now + 5 * 3600e3);
+  store.updatePost(sched, { status: 'tiktok_scheduled', caption: 'old s', caption_key: 'ks', image_path: pngFile(dir, 's.png'), published_at: now + 5 * 3600e3 });
+  const r = engine.resetForNewAccount('second_account');
+  assert.ok(r.ok);
+  const clones = store.postsWithStatus(['ready']).sort((x, y) => x.slot_at - y.slot_at);
+  assert.strictEqual(clones.length, 4);
+  assert.ok(clones[0].slot_at <= Date.now(), 'first post is due right now (published immediately)');
+  assert.strictEqual(clones[0].day, today, 'starts today, not tomorrow');
+  assert.ok(clones.slice(1).every((c, i) => c.slot_at > clones[i].slot_at), 'the rest follow one after another');
+  // upload worker: today's old posts do not block the new account's daily quantity
+  store.setSetting('upload_enabled', '1');
+  let picked = null;
+  engine.runWorker = async (key, pick) => { picked = pick(); };
+  engine.runUploadWorker();
+  assert.ok(picked && picked.id === clones[0].id, 'the first post is uploaded right away (software mode)');
+  const done = store.postsForDay(today).filter((x) => ['posting', 'published', 'tiktok_scheduled'].includes(x.status) && engine.countsForAccount(x)).length;
+  assert.strictEqual(done, 0, "the old account's posts do not count toward the new account's daily quantity");
+  store.close();
+});
+
