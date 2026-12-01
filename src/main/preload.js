@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('api', {
   resetAccount: (name) => ipcRenderer.invoke('account:reset', name),
   recommendTimes: () => ipcRenderer.invoke('times:recommend'),
   applyTimes: (times, source) => ipcRenderer.invoke('times:apply', times, source),
+  setTimesFromChatGPT: (on) => ipcRenderer.invoke('times:chatgpt', on),
   cycleStart: () => ipcRenderer.invoke('cycle:start'),
   cyclePause: () => ipcRenderer.invoke('cycle:pause'),
   cycleResume: () => ipcRenderer.invoke('cycle:resume'),

@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { ACTIVE_STATUSES } = require('./db');
-const { dayKey, planDay, MIN_GAP_MS } = require('./scheduler');
+const { dayKey, planDay, pktTime, MIN_GAP_MS } = require('./scheduler');
 const { ChromeUnavailableError, INSTRUCTIONS } = require('./automation/chrome');
 const chatgpt = require('./automation/chatgpt');
 const tiktok = require('./automation/tiktok');
@@ -55,6 +55,7 @@ class Engine extends EventEmitter {
     this.notify = notify || (() => {});
     this.timer = null;
     this.ticking = false;
+    this.askingTimes = false;
     this.abort = { gen: false, upload: false };
     this.workers = { upload: newWorker('TikTok upload') };
     this.syncGenWorkers();
@@ -325,7 +326,7 @@ class Engine extends EventEmitter {
       const day = dayKey(date);
       const posts = this.store.postsForDay(day);
       const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
-      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimes() });
+      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
       for (const id of plan.remove) this.store.deletePost(id);
       for (const t of plan.add) this.store.createPost(day, t);
       if (plan.add.length || plan.remove.length) {
@@ -350,6 +351,8 @@ class Engine extends EventEmitter {
       if (this.store.promoteDueTikTokScheduled(now)) this.emit('change');
       this.cycleStep();
       if (!(await this.ensureChrome())) return;
+      // Before the day's posts are scheduled: ask ChatGPT for that day's best posting times.
+      await this.ensureDailyTimes();
       if (this.status.phase !== 'running' && !this.anyAttention()) this.setStatus({ phase: 'running', step: '' });
     } catch (e) {
       this.log.error(`Tick error: ${e.stack || e.message}`);
@@ -702,7 +705,7 @@ class Engine extends EventEmitter {
     const day = dayKey(base);
     const posts = this.store.postsForDay(day);
     const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
-    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimes() });
+    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
     for (const t of plan.add) this.store.createPost(day, t);
     if (plan.add.length) this.log.info(`Queue: planned ${plan.add.length} posts for ${day} (continuous generation).`);
     return plan.add.length > 0;
@@ -842,7 +845,7 @@ class Engine extends EventEmitter {
       const date = new Date(now); date.setHours(12, 0, 0, 0); date.setDate(date.getDate() + i);
       const day = dayKey(date);
       const active = this.store.postsForDay(day).filter((p) => ACTIVE_STATUSES.includes(p.status) && p.status !== 'ready');
-      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: 0, now, fixedTimes: this.postingTimes() });
+      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: 0, now, fixedTimes: this.postingTimesFor(day) });
       out.push(...plan.add.slice(0, count - out.length));
     }
     return out;
@@ -886,6 +889,85 @@ class Engine extends EventEmitter {
     this.log.info(`Posting times (PKT) set: ${clean.join(', ') || 'automatic spread'}`);
     this.emit('change');
     return { ok: true, times: clean };
+  }
+
+  // ================= daily posting times from ChatGPT =================
+  timesFromChatGPT() { return this.store.getSetting('times_from_chatgpt', '1') === '1'; }
+
+  setTimesFromChatGPT(on) {
+    this.store.setSetting('times_from_chatgpt', on ? '1' : '0');
+    this.log.info(`Ask ChatGPT for posting times every day: ${on ? 'ON' : 'OFF'}`);
+    this.emit('change');
+    if (on && this.running) setTimeout(() => this.tick(), 200);
+    return { ok: true };
+  }
+
+  timesByDay() {
+    try { return JSON.parse(this.store.getSetting('posting_times_by_day', '{}')); } catch (_) { return {}; }
+  }
+
+  // Times used to plan a day: ChatGPT's times for that date (when on), otherwise the confirmed times (or spread).
+  postingTimesFor(day) {
+    if (this.timesFromChatGPT()) {
+      const t = this.timesByDay()[day];
+      if (t && t.length) return t;
+    }
+    return this.postingTimes();
+  }
+
+  // Days that are about to be scheduled: today (software-based) or TikTok's 10-day window (TikTok-based).
+  upcomingDays() {
+    const n = this.schedulingMode() === 'tiktok' ? TIKTOK_DAYS_AHEAD : 1;
+    const out = [];
+    for (let i = 0; i < n; i++) { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + i); out.push(dayKey(d)); }
+    return out;
+  }
+
+  // Asks ChatGPT once for all upcoming days that have no times yet, then moves those days' not-yet-uploaded posts to
+  // the new times. Never blocks scheduling: on failure the current times are used and it is asked again in an hour.
+  async ensureDailyTimes() {
+    if (!this.timesFromChatGPT() || this.askingTimes || !this.running) return;
+    const byDay = this.timesByDay();
+    const today = dayKey();
+    for (const d of Object.keys(byDay)) if (d < today) delete byDay[d];
+    const missing = this.upcomingDays().filter((d) => !byDay[d]);
+    if (!missing.length) return;
+    if (Date.now() - (Number(this.store.getSetting('chatgpt_times_failed_at', '0')) || 0) < 60 * 60 * 1000) return;
+    this.askingTimes = true;
+    this.emit('change');
+    let page;
+    try {
+      page = await this.chrome.newPage();
+      const prompts = this.store.listPrompts().map((p) => p.text).join(' | ').slice(0, 300);
+      const res = await chatgpt.askPostingTimes(page, { days: missing, qty: this.dailyQuantity(), niche: prompts });
+      for (const [day, times] of Object.entries(res.days)) {
+        byDay[day] = times;
+        this.applyDayTimes(day, times);
+        this.log.info(`ChatGPT posting times for ${day} (PKT): ${times.join(', ')}`);
+      }
+      this.store.setSetting('posting_times_by_day', JSON.stringify(byDay));
+      this.store.setSetting('chatgpt_times_reason', res.reason);
+      this.store.setSetting('chatgpt_times_failed_at', '0');
+    } catch (e) {
+      this.store.setSetting('chatgpt_times_failed_at', String(Date.now()));
+      this.log.warn(`Could not get posting times from ChatGPT (${e.message.split('\n')[0]}) - using the current times, asking again in 1 hour.`);
+    } finally {
+      this.askingTimes = false;
+      await this.chrome.closePage(page);
+      this.emit('change');
+    }
+  }
+
+  // Moves a day's posts that are not on TikTok yet to the given PKT times (in their existing order).
+  applyDayTimes(day, times) {
+    const now = Date.now();
+    const slots = times.map((t) => pktTime(day, t)).filter((t) => t > now + 20 * 60 * 1000).sort((a, b) => a - b);
+    const posts = this.store.postsForDay(day)
+      .filter((p) => ['scheduled', 'ready'].includes(p.status) && (p.slot_at || p.scheduled_at) > now)
+      .sort((a, b) => (a.slot_at || a.scheduled_at) - (b.slot_at || b.scheduled_at));
+    const taken = this.store.postsForDay(day).filter((p) => ['uploading', 'posting', 'tiktok_scheduled', 'published'].includes(p.status)).map((p) => p.slot_at || p.scheduled_at);
+    const free = slots.filter((t) => !taken.some((x) => Math.abs(x - t) < 15 * 60 * 1000));
+    posts.forEach((p, k) => { if (free[k]) this.store.updatePost(p.id, { slot_at: free[k], scheduled_at: free[k] }); });
   }
 
   // ================= TikTok scheduling capacity =================
@@ -1021,7 +1103,14 @@ class Engine extends EventEmitter {
       stats: this.store.stats(today, this.currentAccount()),
       account: { name: this.currentAccount(), detected: this.store.getSetting('tiktok_account_detected', null) },
       geminiRemovable: this.store.removablePostsByProvider('gemini').length,
-      postingTimes: { times: this.postingTimes(), source: this.store.getSetting('posting_times_source', '') },
+      postingTimes: {
+        times: this.postingTimes(),
+        source: this.store.getSetting('posting_times_source', ''),
+        fromChatGPT: this.timesFromChatGPT(),
+        byDay: Object.entries(this.timesByDay()).filter(([d]) => d >= today).sort().slice(0, 3).map(([day, times]) => ({ day, times })),
+        reason: this.store.getSetting('chatgpt_times_reason', ''),
+        asking: this.askingTimes,
+      },
       capacity: this.capacity(),
       cycle: { state: this.cycleState(), phase: this.store.getSetting('cycle_phase', '') },
       prompts: this.store.listPrompts(),

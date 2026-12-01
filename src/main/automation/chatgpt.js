@@ -415,4 +415,53 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
 const CHATGPT_DRIVER = { name: 'ChatGPT', openChat, sendAndCaptureImage, ask };
 const generatePost = (page, opts) => generatePostWith(CHATGPT_DRIVER, page, opts);
 
-module.exports = { FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };
+// ---------- daily posting times from ChatGPT ----------
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const FALLBACK_TIMES = ['20:00', '13:00', '22:00', '18:00', '09:00', '15:00', '23:00', '11:00', '17:00', '21:00', '12:00', '19:00', '08:00', '16:00', '14:00', '10:00', '00:00', '07:00', '01:00', '06:00'];
+const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+
+// Cleans ChatGPT's list: "HH:MM" 24h, unique, at least 30 minutes apart, exactly qty (filled sensibly if short).
+function normalizeTimes(list, qty) {
+  const out = [];
+  const add = (raw) => {
+    const m = String(raw).trim().match(/^(\d{1,2})[:.](\d{2})\s*(am|pm)?$/i);
+    if (!m) return;
+    let h = Number(m[1]);
+    const min = Number(m[2]);
+    if (m[3] ? (h < 1 || h > 12) : h > 23) return;
+    if (m[3]) { const pm = /pm/i.test(m[3]); if (h === 12) h = pm ? 12 : 0; else if (pm) h += 12; }
+    if (min > 59) return;
+    const t = `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+    if (out.some((x) => Math.min(Math.abs(toMin(x) - toMin(t)), 1440 - Math.abs(toMin(x) - toMin(t))) < 30)) return;
+    out.push(t);
+  };
+  (Array.isArray(list) ? list : []).forEach(add);
+  for (const t of FALLBACK_TIMES) { if (out.length >= qty) break; add(t); }
+  return out.slice(0, qty).sort();
+}
+
+// Asks ChatGPT for the best TikTok posting times (PKT) for the given dates. Returns { days: {day: [times]}, reason }.
+async function askPostingTimes(page, { days, qty, niche, shouldAbort }) {
+  await openChat(page, { shouldAbort });
+  const list = days.map((d) => { const [y, m, dd] = d.split('-').map(Number); return `${d} (${WEEKDAYS[new Date(y, m - 1, dd).getDay()]})`; }).join(', ');
+  const prompt = [
+    `I publish ${qty} TikTok posts per day. My audience is in Pakistan (Pakistan Standard Time, PKT, UTC+5).`,
+    niche ? `Content niche: ${niche}` : '',
+    `For each date below, give the ${qty} best times to publish so each post reaches the most viewers in Pakistan, spread sensibly over the day (at least 45 minutes apart). Consider the weekday.`,
+    `Dates: ${list}`,
+    'Reply with ONLY a JSON object in a ```json code block, 24-hour PKT times:',
+    `{"days": {"${days[0]}": ["HH:MM"]}, "reason": "one short sentence"}`,
+  ].filter(Boolean).join('\n');
+  const reply = await ask(page, prompt, { shouldAbort });
+  const json = extractJson(reply.text);
+  if (!json || typeof json.days !== 'object') throw new UiError('ChatGPT did not return posting times');
+  const out = {};
+  for (const d of days) {
+    const raw = json.days[d] || json.days[d.replace(/^\d{4}-/, '')];
+    if (Array.isArray(raw) && raw.length) out[d] = normalizeTimes(raw, qty);
+  }
+  if (!Object.keys(out).length) throw new UiError('ChatGPT did not return posting times for the requested dates');
+  return { days: out, reason: String(json.reason || '').slice(0, 200) };
+}
+
+module.exports = { askPostingTimes, normalizeTimes, FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };

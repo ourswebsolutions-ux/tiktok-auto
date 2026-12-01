@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
-const { planTimes, planDay, atLocal, dayKey, MIN_GAP_MS } = require('../src/main/scheduler');
+const { planTimes, planDay, atLocal, dayKey, pktTime, MIN_GAP_MS } = require('../src/main/scheduler');
 const { Store } = require('../src/main/db');
 const { extractJson, normalizeContent, imageType } = require('../src/main/automation/chatgpt');
 const { rankSounds, collectMusic } = require('../src/main/automation/tiktok');
@@ -666,5 +666,50 @@ test('automation cycle: schedules while TikTok has room, generates when full or 
   assert.strictEqual(engine.cycleState(), 'off');
   assert.strictEqual(engine.timer, null);
   await new Promise((r) => setTimeout(r, 700));
+  store.close();
+});
+
+test('daily posting times from ChatGPT: asked once for upcoming days, posts moved to those times, never blocks', async () => {
+  const chatgptMod = require('../src/main/automation/chatgpt');
+  const { normalizeTimes } = chatgptMod;
+  assert.deepStrictEqual(normalizeTimes(['9:00', '1:30 PM', '13:45', '25:00'], 3), ['09:00', '13:30', '20:00'], 'cleaned, 30+ min apart, filled to the daily quantity');
+
+  const store = new Store(tmpDb());
+  store.addPrompt('AI automation tips');
+  store.setSetting('daily_quantity', '2');
+  store.setSetting('scheduling_mode', 'tiktok');
+  store.setSetting('upload_enabled', '1');
+  const engine = new (require('../src/main/engine').Engine)({ store, chrome: { isConnected: () => true, newPage: async () => ({ isClosed: () => false }), closePage: async () => {} }, dirs: {}, log: quietLog });
+  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); const day = dayKey(tomorrow);
+  const p1 = store.createPost(day, pktTime(day, '03:00'));
+  const p2 = store.createPost(day, pktTime(day, '04:00'));
+  store.updatePost(p2, { status: 'ready', caption: 'x', image_path: __filename });
+  const onTikTok = store.createPost(day, pktTime(day, '05:00'));
+  store.updatePost(onTikTok, { status: 'tiktok_scheduled', caption: 'y', published_at: pktTime(day, '05:00') });
+  const original = chatgptMod.askPostingTimes;
+  let asked = 0;
+  chatgptMod.askPostingTimes = async (page, { days, qty }) => { asked++; const out = {}; days.forEach((d) => { out[d] = ['13:00', '21:00'].slice(0, qty); }); return { days: out, reason: 'Lunch and evening peaks in Pakistan' }; };
+  try {
+    await engine.ensureDailyTimes();
+  } finally { chatgptMod.askPostingTimes = original; }
+  assert.strictEqual(asked, 1, 'one ChatGPT request for all upcoming days');
+  assert.deepStrictEqual(engine.postingTimesFor(day), ['13:00', '21:00']);
+  const pkt = (id) => new Date(store.getPost(id).slot_at + 5 * 3600e3).toISOString().slice(11, 16);
+  assert.deepStrictEqual([pkt(p1), pkt(p2)], ['13:00', '21:00'], 'posts of that day moved to ChatGPT times');
+  assert.strictEqual(pkt(onTikTok), '05:00', 'posts already on TikTok are not touched');
+  await engine.ensureDailyTimes();
+  assert.strictEqual(asked, 1, 'not asked again for days that already have times');
+
+  // failure: does not block, asked again only after an hour
+  store.setSetting('posting_times_by_day', '{}');
+  chatgptMod.askPostingTimes = async () => { throw new Error('ChatGPT unavailable'); };
+  try {
+    await engine.ensureDailyTimes();
+    assert.ok(Number(store.getSetting('chatgpt_times_failed_at')) > 0);
+    let called = false;
+    chatgptMod.askPostingTimes = async () => { called = true; return { days: {}, reason: '' }; };
+    await engine.ensureDailyTimes();
+    assert.strictEqual(called, false, 'no retry loop - waits an hour');
+  } finally { chatgptMod.askPostingTimes = original; }
   store.close();
 });

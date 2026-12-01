@@ -147,6 +147,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('account:detect', () => engine.detectAccount());
     ipcMain.handle('account:reset', (_e, name) => engine.resetForNewAccount(name));
     ipcMain.handle('times:recommend', () => engine.recommendPostingTimes());
+    ipcMain.handle('times:chatgpt', (_e, on) => engine.setTimesFromChatGPT(!!on));
     ipcMain.handle('times:apply', (_e, times, source) => engine.applyPostingTimes(times, source));
     ipcMain.handle('cycle:start', () => engine.startCycle());
     ipcMain.handle('cycle:pause', () => engine.pauseCycle());

@@ -173,7 +173,8 @@ function AccountCard({ state, onNotice, refresh }) {
   const [busy, setBusy] = useState('');
   const [proposal, setProposal] = useState(null);
   const acct = state.account || { name: 'default' };
-  const times = (state.postingTimes && state.postingTimes.times) || [];
+  const pt = state.postingTimes;
+  const times = (pt && pt.times) || [];
   const shown = acct.name === 'default' ? 'first account' : `@${acct.name}`;
 
   const reset = async () => {
@@ -217,7 +218,22 @@ function AccountCard({ state, onNotice, refresh }) {
         </div>
         <div>
           <label>Posting times (Pakistan time, PKT)</label>
-          <p>{times.length ? times.map((t) => <span key={t} className="chip static">{t}</span>) : <span className="muted">Automatic (spread over 24 hours)</span>}</p>
+          <Switch
+            label="Ask ChatGPT every day"
+            on={!!(pt && pt.fromChatGPT)}
+            onChange={async (v) => { await window.api.setTimesFromChatGPT(v); refresh(); }}
+          />
+          {pt && pt.fromChatGPT ? (
+            <div className="chatgpt-times">
+              {pt.asking && <p className="muted">Asking ChatGPT for the best times...</p>}
+              {pt.byDay.length ? pt.byDay.map((d) => (
+                <p key={d.day}><span className="muted">{d.day}:</span> {d.times.map((t) => <span key={t} className="chip static">{t}</span>)}</p>
+              )) : !pt.asking && <p className="muted">ChatGPT is asked before the day's posts are scheduled{times.length ? ' (until then: your saved times)' : ''}.</p>}
+              {pt.reason && <p className="muted small-text">ChatGPT: {pt.reason}</p>}
+            </div>
+          ) : (
+            <p>{times.length ? times.map((t) => <span key={t} className="chip static">{t}</span>) : <span className="muted">Automatic (spread over 24 hours)</span>}</p>
+          )}
           <button className="btn small" disabled={!!busy} onClick={findTimes}>{busy === 'times' ? 'Checking TikTok analytics...' : 'Recommended Posting Times'}</button>
         </div>
       </div>

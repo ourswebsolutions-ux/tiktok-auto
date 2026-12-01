@@ -99,6 +99,11 @@ caption, hashtags and music keywords are written for that image. ChatGPT's image
   in, refuses if it is still the previous one, and after your confirmation queues every post that was on the previous
   account again for the new account (re-planned from now). The previous account's history is kept (and no longer
   counted), generated images and settings are kept.
+- **Ask ChatGPT every day** (on by default): before a day's posts are scheduled, the app asks ChatGPT for that
+  date's best posting times for your daily quantity (audience in Pakistan, PKT, weekday, your niche) - one request for
+  all upcoming days. The answer is checked (format, at least 30 minutes apart, exactly the daily quantity) and that
+  day's posts that are not on TikTok yet move to those times. If ChatGPT does not answer, scheduling continues with
+  the current times and ChatGPT is asked again an hour later.
 - **Recommended Posting Times:** reads your follower activity in TikTok Studio Analytics when TikTok provides it;
   otherwise suggests clearly labelled general times for a Pakistan audience (PKT, UTC+5). Nothing changes until you
   press *Apply*; the planner then uses exactly these times every day.
