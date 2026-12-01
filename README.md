@@ -56,7 +56,8 @@ in the dashboard to verify. If Chrome isn't reachable, the app shows these instr
 
 1. Add one or more prompts (used in rotation). Write them exactly as you would type them into ChatGPT, e.g.
    *"Create a vertical 9:16 image with a short motivational quote in bold white text on a cinematic background."*
-   Each post sends the prompt again in a new chat, so ChatGPT creates a new image every time.
+   Each ChatGPT tab keeps one conversation and sends the prompt again for every post, asking for a completely new
+   concept each time, so ChatGPT creates a new, different image every time.
 2. Set **Posts per day** (1–20).
 3. Press **Start Automation**.
 
@@ -72,7 +73,8 @@ On GNOME, tray icons need the *AppIndicator* extension (`sudo apt install gnome-
 ## Image & caption: ChatGPT
 
 Images and captions are created with **ChatGPT** (chatgpt.com) in your own logged-in Chrome: your prompt is sent
-exactly as written in a new chat, the image is captured (regenerated automatically if it fails), then the title,
+in the tab's own conversation (see *One conversation per tab* below), the image is captured (regenerated automatically
+if it fails), then the title,
 caption, hashtags and music keywords are written for that image. ChatGPT's image limit is detected and waited out.
 (Gemini was removed. Older Gemini-made posts can be removed with *Remove Gemini-generated Posts* - see below.)
 
@@ -163,11 +165,18 @@ posting times are the same in both modes, and automation runs continuously until
 - **Single tab** – one ChatGPT tab generates images one after another.
 - **Multiple tabs** – "How many ChatGPT tabs do you want to use?" (2–10, default 5). Each tab is an independent
   image worker in your own Chrome: it takes the next post from one central queue (a post can never be taken by two
-  tabs), sends that post's prompt in a new chat, waits for a real image, exports it, and immediately takes the next
-  post. A failing tab retries in the same tab after a short pause while the other tabs continue. The dashboard lists
+  tabs), sends that post's prompt in **its own conversation**, waits for a real image, exports it, and immediately takes
+  the next post. A failing tab retries in the same tab after a short pause while the other tabs continue. The dashboard lists
   every tab and what it is doing.
 - Ideas, captions and images are checked against all posts including the ones other tabs just finished, so parallel
   tabs never produce duplicates.
+- **One conversation per tab:** a tab opens a ChatGPT chat once and keeps using it. The first image gets your prompt
+  exactly as written; every next image is asked in the SAME chat with your prompt plus *"a completely NEW and original
+  concept – different idea, design, composition, colours, headline/text and visual elements than every image already
+  created in this chat and than these earlier posts: …"* (the last 15 post ideas). With 10 tabs, 10 conversations
+  generate in parallel. Only images that appear after the new message are taken (older images in the chat are
+  ignored). A new chat is opened only for a tab's first image, after a post failed in that chat (the retry never
+  types into a stuck chat), when the chat is gone, or after 30 images (very long chats make ChatGPT slow).
 - **Limits are respected:** more tabs do not mean more images than ChatGPT allows. When ChatGPT reports a usage
   limit (it applies to the whole account), all tabs pause until it resets. Each open ChatGPT tab also uses memory –
   choose fewer tabs on a slower computer.

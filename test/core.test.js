@@ -849,7 +849,7 @@ test('image: after "No response" the "generate anyway" message is sent; repeated
     ask: async () => ({ text: '```json\n{"idea":"a sunrise","title":"Rise","caption":"New day","hashtags":["#a1","#b2","#c3"],"music_keywords":["calm"],"topic_keywords":["sun"]}\n```' }),
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tap-img-'));
-  const res = await generatePostWith(d, {}, { userPrompt: 'MY PROMPT', recent: [], isDuplicate: () => null, fileBase: path.join(dir, 'p'), log: quietLog });
+  const res = await generatePostWith(d, { url: () => 'https://chatgpt.com/c/x1' }, { userPrompt: 'MY PROMPT', recent: [], isDuplicate: () => null, fileBase: path.join(dir, 'p'), log: quietLog });
   assert.deepStrictEqual(sent, ['MY PROMPT', FORCE_IMAGE_MESSAGE, 'MY PROMPT'], 'prompt -> "generate anyway" -> fresh chat with the prompt');
   assert.strictEqual(chats, 2, 'a fresh chat was opened after the connection dropped twice');
   assert.ok(fs.existsSync(res.image.file));
@@ -930,4 +930,61 @@ test('export all as ZIP: only the PNG images of every generated post; removed po
   assert.ok(!names.some((n) => n.includes(`post-${gone}.`)), 'removed posts are not exported');
   assert.ok(files[names.find((n) => n.endsWith(`post-${ready}.png`))].equals(png));
   store.close();
+});
+
+test('each tab reuses its own ChatGPT chat: next image in the same chat with a new concept; new chat only when needed', async () => {
+  const { generatePostWith, nextImagePrompt, MAX_IMAGES_PER_CHAT } = require('../src/main/automation/chatgpt');
+  const png = Buffer.alloc(40); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(1024, 16); png.writeUInt32BE(1024, 20);
+  const mkDriver = () => {
+    const d = {
+      name: 'ChatGPT', sent: [], opened: 0, fail: false,
+      openChat: async () => { d.opened++; },
+      chatReady: async () => true,
+      sendAndCaptureImage: async (_p, msg) => {
+        d.sent.push(msg);
+        if (d.fail) return { text: 'I cannot', error: true, retryButton: false };
+        const body = Buffer.concat([png, Buffer.from(String(d.sent.length))]); // every image different
+        return { image: { body, size: { w: 1024, h: 1024 } }, text: '' };
+      },
+      ask: async () => ({ text: `\`\`\`json\n{"idea":"idea ${Math.random()}","title":"T","caption":"C ${Math.random()}","hashtags":["#a1","#b2","#c3"],"music_keywords":["calm"],"topic_keywords":["x"]}\n\`\`\`` }),
+    };
+    return d;
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tap-reuse-'));
+  const opts = (n, extra = {}) => ({ userPrompt: `PROMPT ${n}`, recent: [{ idea: 'a red sunrise over mountains' }], isDuplicate: () => null, fileBase: path.join(dir, `p${n}`), log: quietLog, ...extra });
+
+  // Two tabs, each with its own conversation, three images each.
+  const tab1 = { url: () => 'https://chatgpt.com/c/chat-1' };
+  const tab2 = { url: () => 'https://chatgpt.com/c/chat-2' };
+  const d1 = mkDriver(); const d2 = mkDriver();
+  await Promise.all([
+    (async () => { for (let i = 1; i <= 3; i++) await generatePostWith(d1, tab1, opts(`1-${i}`)); })(),
+    (async () => { for (let i = 1; i <= 3; i++) await generatePostWith(d2, tab2, opts(`2-${i}`)); })(),
+  ]);
+  for (const [d, t] of [[d1, '1'], [d2, '2']]) {
+    assert.strictEqual(d.opened, 1, `tab ${t}: only ONE chat opened for 3 images`);
+    assert.strictEqual(d.sent[0], `PROMPT ${t}-1`, 'first image: the prompt exactly as written');
+    assert.strictEqual(d.sent[1], nextImagePrompt(`PROMPT ${t}-2`, [{ idea: 'a red sunrise over mountains' }]));
+    assert.ok(d.sent[1].includes(`PROMPT ${t}-2`) && /completely NEW and original concept/.test(d.sent[1]) && d.sent[1].includes('a red sunrise over mountains'));
+  }
+
+  // A failed post marks the chat as broken: the retry starts a fresh chat (no prompt sent twice into the stuck one).
+  d1.fail = true;
+  await assert.rejects(generatePostWith(d1, tab1, opts('1-4')));
+  d1.fail = false;
+  const before = d1.opened;
+  await generatePostWith(d1, tab1, opts('1-5'));
+  assert.strictEqual(d1.opened, before + 1, 'fresh chat after a failed post');
+  assert.strictEqual(d1.sent[d1.sent.length - 1], 'PROMPT 1-5');
+
+  // Chat gone / not ready (closed, navigated away): a new chat instead of typing into the wrong page.
+  d2.chatReady = async () => false;
+  await generatePostWith(d2, tab2, opts('2-4'));
+  assert.strictEqual(d2.opened, 2);
+
+  // Very long chat: a fresh one after MAX_IMAGES_PER_CHAT images.
+  const d3 = mkDriver();
+  const tab3 = { url: () => 'https://chatgpt.com/c/chat-3' };
+  for (let i = 0; i <= MAX_IMAGES_PER_CHAT; i++) await generatePostWith(d3, tab3, opts(`3-${i}`));
+  assert.strictEqual(d3.opened, 2, `new chat only after ${MAX_IMAGES_PER_CHAT} images`);
 });

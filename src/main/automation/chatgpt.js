@@ -371,13 +371,22 @@ function imageSize(buf) {
 
 
 const GENERATED_IMAGE_URL = /\/backend-api\/estuary\/content\?id=file_|files\.oaiusercontent\.com\//;
+// The file id of a generated image ("file_..."), so an older image in a reused chat is never taken for the new one.
+const imageFileId = (url) => (String(url).match(/(file[_-][A-Za-z0-9]+)/) || [])[1] || null;
+async function imageIdsInPage(page) {
+  const ids = await page.evaluate(() => (document.documentElement.innerHTML.match(/file[_-][A-Za-z0-9]+/g) || [])).catch(() => []);
+  return new Set(ids);
+}
 
 // Sends `message` exactly as given and waits for a generated image. Returns { image, text }, image = null if none.
 // The image bytes come from the response the ChatGPT page itself loads to display the picture.
 async function sendAndCaptureImage(page, message, { shouldAbort, onProblem } = {}) {
   const captured = [];
+  const old = await imageIdsInPage(page); // images already in this chat (earlier posts)
   const onResponse = async (r) => {
     if (!GENERATED_IMAGE_URL.test(r.url()) || !/^image\//.test(r.headers()['content-type'] || '')) return;
+    const fid = imageFileId(r.url());
+    if (fid && old.has(fid)) return;
     try {
       const body = await r.body();
       const size = imageSize(body);
@@ -394,8 +403,12 @@ async function sendAndCaptureImage(page, message, { shouldAbort, onProblem } = {
   let best = captured[captured.length - 1] || null; // the final image loads last (after any previews)
   if (!best && result.imageLabel) {
     // Fallback: the image URL is in the page; fetch it from within the page itself.
-    const data = await page.evaluate(async () => {
-      const urls = document.documentElement.innerHTML.match(/https:\/\/chatgpt\.com\/backend-api\/estuary\/content\?id=file_[^"'\s)<>]+/g) || [];
+    const data = await page.evaluate(async (oldIds) => {
+      // Only the newest answer (in a reused chat the earlier images are on the page too).
+      const turns = document.querySelectorAll('[data-talvt-turn-state]');
+      const scope = turns[turns.length - 1] || [...document.querySelectorAll('[data-message-author-role="assistant"]')].pop() || document.documentElement;
+      const urls = (scope.innerHTML.match(/https:\/\/chatgpt\.com\/backend-api\/estuary\/content\?id=file_[^"'\s)<>]+/g) || [])
+        .filter((u) => !oldIds.some((id) => u.includes(id)));
       const url = urls.length ? urls[urls.length - 1].replace(/&amp;/g, '&') : null;
       if (!url) return null;
       const r = await fetch(url, { credentials: 'include' });
@@ -404,7 +417,7 @@ async function sendAndCaptureImage(page, message, { shouldAbort, onProblem } = {
       let s = '';
       for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
       return btoa(s);
-    }).catch(() => null);
+    }, [...old]).catch(() => null);
     if (data) {
       const body = Buffer.from(data, 'base64');
       const size = imageSize(body);
@@ -432,15 +445,77 @@ async function saveImage(best, fileBase, page) {
 
 /**
  * Creates one post:
- *  1. sends the creator's prompt to ChatGPT EXACTLY as written (nothing added or changed) and captures the image,
+ *  1. sends the creator's prompt to ChatGPT (in a new chat exactly as written; in the tab's reused chat as written
+ *     plus "create a completely new concept") and captures the image,
  *  2. in the same chat asks for title, caption, hashtags and music keywords that match that image.
  * `isDuplicate(details)` returns a reason when the post repeats earlier ones; `isDuplicateImage(buffer)` for images.
  */
+// ---------- one conversation per tab, reused for image after image ----------
+// Each tab keeps its own ChatGPT conversation. After an image is done, the next post's prompt is sent in the SAME
+// chat with the instruction to create a completely new concept. A new chat is only opened for the first image of a
+// tab, after a failed post (that chat may be stuck on a refusal / error), when the chat is gone, or after
+// MAX_IMAGES_PER_CHAT images (very long chats make ChatGPT's page slow and eventually hit its length limit).
+const MAX_IMAGES_PER_CHAT = 30;
+const chats = new WeakMap(); // page -> { url, images, broken }
+const chatOf = (page) => { if (!chats.has(page)) chats.set(page, { url: null, images: 0, broken: false }); return chats.get(page); };
+
+// True when the tab still shows this worker's conversation and ChatGPT is idle (waits for a leftover answer).
+async function chatReady(page, { shouldAbort } = {}) {
+  const st = chatOf(page);
+  if (!st.url || page.isClosed()) return false;
+  const conv = (u) => (String(u).match(/\/c\/([\w-]+)/) || [])[1] || null;
+  if (!conv(page.url()) || conv(page.url()) !== conv(st.url)) return false;
+  if (await detectChallenge(page)) return false; // openChat shows it to the user
+  const idle = await waitUntil(page, async () => {
+    const t = await lastTurn(page);
+    const busy = t.state === 'in_progress' || (await visible(page.locator(STOP)));
+    return !busy && (await visible(page.locator(COMPOSER).filter({ visible: true })));
+  }, { timeout: 5 * 60 * 1000, label: 'the ChatGPT chat to be ready', site: 'ChatGPT', shouldAbort }).catch(() => false);
+  if (!idle) return false;
+  await dismissOverlays(page);
+  return true;
+}
+
+// The message for the next image in a reused chat: the creator's prompt exactly as written + "new concept".
+function nextImagePrompt(userPrompt, recent = []) {
+  const ideas = [...new Set(recent.map((r) => (r.idea || '').replace(/\s+/g, ' ').trim()).filter(Boolean))].slice(0, 15);
+  return [
+    'Now create the NEXT image. Follow these instructions exactly as written:',
+    '',
+    userPrompt,
+    '',
+    'It must be a completely NEW and original concept: a different idea, design, composition, colours, headline/text and visual elements than every image already created in this chat'
+      + (ideas.length ? ' and than these earlier posts:' : '.'),
+    ...ideas.map((i) => `- ${i.slice(0, 140)}`),
+    '',
+    'Generate the actual image now.',
+  ].join('\n');
+}
+
 // Sent when the AI answers with text (or fails) instead of an image.
 const FORCE_IMAGE_MESSAGE = 'Please generate the image anyway. Generate the actual image NOW. Do not provide explanations, suggestions, or text. I need the actual image output. Try again using a new original creative concept.';
 
-async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDuplicateImage, fileBase, log, shouldAbort }) {
-  await d.openChat(page, { shouldAbort });
+async function generatePostWith(d, page, opts) {
+  const st = chatOf(page);
+  try {
+    const res = await generateInChat(d, page, st, opts);
+    st.images += 1;
+    st.broken = false;
+    st.url = page.url();
+    return res;
+  } catch (e) {
+    st.broken = true; // the next post starts a fresh chat
+    throw e;
+  }
+}
+
+async function generateInChat(d, page, st, { userPrompt, recent = [], isDuplicate, isDuplicateImage, fileBase, log, shouldAbort }) {
+  const reuse = !!st.url && !st.broken && st.images < MAX_IMAGES_PER_CHAT && !!d.chatReady && (await d.chatReady(page, { shouldAbort }));
+  if (!reuse) {
+    await d.openChat(page, { shouldAbort });
+    Object.assign(st, { url: null, images: 0, broken: false });
+  }
+  const firstMessage = reuse ? nextImagePrompt(userPrompt, recent) : userPrompt;
   let img = null;
   let lastProblem = '';
   let retryButton = false;
@@ -451,14 +526,15 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
     // when it shows one, otherwise by asking for it - and check again whether an image was created.
     // After the connection was lost twice in a row the chat itself is replaced by a fresh one (like a restart).
     const freshChat = connErrors >= 2;
-    const message = attempt === 0 || freshChat ? userPrompt : (retryButton ? null : FORCE_IMAGE_MESSAGE);
-    if (attempt === 0) log.info(`Sending your prompt to ${d.name} exactly as written`);
+    const message = attempt === 0 ? firstMessage : freshChat ? userPrompt : (retryButton ? null : FORCE_IMAGE_MESSAGE);
+    if (attempt === 0) log.info(reuse ? `Same ${d.name} chat (image ${st.images + 1}): sending your prompt with "new concept" for the next image` : `New ${d.name} chat: sending your prompt exactly as written`);
     else if (freshChat) log.warn(`${d.name} connection keeps dropping - opening a fresh chat and sending your prompt again (attempt ${attempt + 1}/6)`);
     else log.warn(`No image (${lastProblem || 'no image in the reply'}) - ${retryButton ? `pressing ${d.name} Retry` : `sending "${FORCE_IMAGE_MESSAGE.slice(0, 40)}..."`} (attempt ${attempt + 1}/6)`);
     if (freshChat) {
       connErrors = 0;
       // eslint-disable-next-line no-await-in-loop
       await d.openChat(page, { shouldAbort });
+      Object.assign(st, { url: null, images: 0, broken: false });
     }
     if (attempt > 0) {
       // eslint-disable-next-line no-await-in-loop
@@ -524,7 +600,7 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
 }
 
 // The ChatGPT implementation of the post flow.
-const CHATGPT_DRIVER = { name: 'ChatGPT', openChat, sendAndCaptureImage, ask };
+const CHATGPT_DRIVER = { name: 'ChatGPT', openChat, chatReady, sendAndCaptureImage, ask };
 const generatePost = (page, opts) => generatePostWith(CHATGPT_DRIVER, page, opts);
 
 // ---------- daily posting times from ChatGPT ----------
@@ -576,4 +652,4 @@ async function askPostingTimes(page, { days, qty, niche, shouldAbort }) {
   return { days: out, reason: String(json.reason || '').slice(0, 200) };
 }
 
-module.exports = { ask, CONNECTION_RE, askPostingTimes, normalizeTimes, FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };
+module.exports = { nextImagePrompt, MAX_IMAGES_PER_CHAT, ask, CONNECTION_RE, askPostingTimes, normalizeTimes, FORCE_IMAGE_MESSAGE, generatePostWith, saveImage, limitResetDelay, checkChatGPT, openChat, generatePost, extractJson, normalizeContent, buildDetailsPrompt, imageType, imageSize };
