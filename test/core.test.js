@@ -745,3 +745,40 @@ test('reset (your case): old account already posted today - the new account star
   store.close();
 });
 
+
+test('delete all generated images: files + pending posts gone, TikTok history kept, slots refilled, export optional', () => {
+  const media = fs.mkdtempSync(path.join(os.tmpdir(), 'media-'));
+  const exp = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-'));
+  const store = new Store(tmpDb());
+  store.setSetting('daily_quantity', '2');
+  const engine = new (require('../src/main/engine').Engine)({ store, chrome: { isConnected: () => false }, dirs: { media, export: exp }, log: quietLog });
+  const now = Date.now();
+  const tomorrow = new Date(now + 86400e3); const day = dayKey(tomorrow);
+  const ready = store.createPost(day, now + 86400e3);
+  store.updatePost(ready, { status: 'ready', caption: 'r', image_path: pngFile(media, 'r.png'), image_hash: 'h1' });
+  const empty = store.createPost(day, now + 90000e3);
+  const pub = store.createPost(dayKey(), now - 3600e3);
+  store.updatePost(pub, { status: 'published', caption: 'p', caption_key: 'kp', image_path: pngFile(media, 'p.png'), image_hash: 'h2', published_at: now - 3600e3 });
+  fs.writeFileSync(path.join(exp, `${day}_1200_post-${ready}.png`), 'x');
+  fs.writeFileSync(path.join(exp, 'my-own-file.txt'), 'keep');
+
+  store.setSetting('gen_enabled', '1');
+  assert.strictEqual(engine.deleteAllImages().ok, false, 'refuses while Generate is on');
+  store.setSetting('gen_enabled', '0');
+
+  const r = engine.deleteAllImages({ includeExport: false });
+  assert.ok(r.ok);
+  assert.strictEqual(fs.readdirSync(media).length, 0, 'all image files deleted');
+  assert.strictEqual(store.getPost(ready).status, 'removed');
+  assert.strictEqual(store.getPost(empty).status, 'scheduled', 'empty planned slot kept - gets a new image');
+  assert.strictEqual(store.getPost(pub).status, 'published', 'TikTok history kept');
+  assert.strictEqual(store.stats(dayKey()).totalPublished, 1);
+  assert.strictEqual(store.countImagesGenerated(), 0, 'images generated back to 0');
+  assert.strictEqual(fs.readdirSync(exp).length, 2, 'Export folder untouched when not chosen');
+  assert.ok(store.postsForDay(day).filter((p) => p.status === 'scheduled').length >= 1, 'slots ready to be filled with new images');
+  assert.ok(store.nextToGenerate(now + 1e10), 'image generation has work again');
+
+  engine.deleteAllImages({ includeExport: true });
+  assert.deepStrictEqual(fs.readdirSync(exp), ['my-own-file.txt'], 'only the app\'s export files deleted');
+  store.close();
+});

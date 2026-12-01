@@ -197,6 +197,15 @@ function AccountCard({ state, onNotice, refresh }) {
     refresh();
   };
 
+  const deleteAll = async () => {
+    const n = (state.overview && state.overview.imagesGenerated) || 0;
+    if (!window.confirm(`Delete ALL generated images (${n})?\n\nAll image files and all posts that are not on TikTok yet are deleted. You can then generate new ones with ChatGPT and upload them again.\n\nKept: history of posts already on TikTok, prompts, settings.\n\nThis cannot be undone.`)) return;
+    const withExport = window.confirm('Also delete the copies in your Export folder (Documents/TikTok Auto Poster Export)?\n\nOK = delete them too, Cancel = keep the Export copies.');
+    const r = await window.api.deleteAllImages(withExport);
+    onNotice(r.ok ? { tone: 'ok', title: `All generated images deleted: ${r.removed} post(s), ${r.files} file(s). Turn on Generate images to create new ones.` } : { tone: 'warn', title: r.message });
+    refresh();
+  };
+
   const findTimes = async () => {
     setBusy('times');
     try { setProposal(await window.api.recommendTimes()); } finally { setBusy(''); }
@@ -212,9 +221,11 @@ function AccountCard({ state, onNotice, refresh }) {
           <button className="btn small" disabled={!!busy} onClick={reset}>{busy === 'reset' ? 'Checking Chrome...' : 'Reset for New TikTok Account'}</button>
         </div>
         <div>
-          <label>Gemini-generated posts</label>
+          <label>Clean-up</label>
           <p><strong>{state.geminiRemovable || 0}</strong> <span className="muted">not on TikTok (removable)</span></p>
           <button className="btn small danger" disabled={!state.geminiRemovable} onClick={removeGemini}>Remove Gemini-generated Posts</button>
+          <p className="muted small-text">Start completely fresh (e.g. for a new account):</p>
+          <button className="btn small danger" onClick={deleteAll}>Delete All Generated Images</button>
         </div>
         <div>
           <label>Posting times (Pakistan time, PKT)</label>

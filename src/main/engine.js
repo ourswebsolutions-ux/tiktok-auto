@@ -326,7 +326,7 @@ class Engine extends EventEmitter {
       const day = dayKey(date);
       const posts = this.store.postsForDay(day);
       const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status) && this.countsForAccount(p));
-      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
+      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.filter((p) => p.status !== 'removed').length, now, fixedTimes: this.postingTimesFor(day) });
       for (const id of plan.remove) this.store.deletePost(id);
       for (const t of plan.add) this.store.createPost(day, t);
       if (plan.add.length || plan.remove.length) {
@@ -705,7 +705,7 @@ class Engine extends EventEmitter {
     const day = dayKey(base);
     const posts = this.store.postsForDay(day);
     const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status) && this.countsForAccount(p));
-    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimesFor(day) });
+    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.filter((p) => p.status !== 'removed').length, now, fixedTimes: this.postingTimesFor(day) });
     for (const t of plan.add) this.store.createPost(day, t);
     if (plan.add.length) this.log.info(`Queue: planned ${plan.add.length} posts for ${day} (continuous generation).`);
     return plan.add.length > 0;
@@ -783,6 +783,37 @@ class Engine extends EventEmitter {
     this.log.info(`[post ${id}] Removed by you.`);
     this.emit('change');
     return { ok: true };
+  }
+
+  // Deletes ALL generated images to start fresh (e.g. for a new TikTok account): every image file in the media folder,
+  // all posts not on TikTok that have content (pending, failed, ...), optionally the Export copies. Kept: history and
+  // stats of posts already on TikTok (only their image file is deleted), prompts, settings and the planned time slots,
+  // which are simply filled again by new ChatGPT images.
+  deleteAllImages({ includeExport = false } = {}) {
+    if (this.busy || this.genEnabled() || this.uploadEnabled() || this.cycleState() === 'running') {
+      return { ok: false, message: 'Turn off Generate images and Auto upload (and stop/pause the automation cycle) first, then try again.' };
+    }
+    let removed = 0;
+    for (const p of this.store.postsWithStatus(['scheduled', 'ready', 'failed', 'missed', 'cancelled', 'unverified'])) {
+      if (!p.caption && !p.image_path) continue; // empty planned slot: kept, it gets a new image later
+      this.store.markRemoved(p.id, 'All generated images deleted');
+      removed++;
+    }
+    for (const p of this.store.postsWithStatus(['published', 'tiktok_scheduled'])) this.store.updatePost(p.id, { image_path: null, image_hash: null });
+    let files = 0;
+    const wipe = (dir, match) => {
+      if (!dir || !fs.existsSync(dir)) return;
+      for (const f of fs.readdirSync(dir)) {
+        if (match && !match.test(f)) continue;
+        try { fs.rmSync(path.join(dir, f), { force: true }); files++; } catch (_) { /* in use */ }
+      }
+    };
+    wipe(this.dirs.media);
+    if (includeExport) wipe(this.dirs.export, /_post-\d+\.(png|jpe?g|webp|json|txt)$/i);
+    this.ensureSchedule();
+    this.log.info(`Deleted all generated images: ${removed} post(s) removed, ${files} file(s) deleted${includeExport ? ' (incl. Export folder)' : ''}. History of posts on TikTok kept.`);
+    this.emit('change');
+    return { ok: true, removed, files };
   }
 
   // Bulk clean-up of Gemini-made posts that are not on TikTok (ChatGPT posts are never touched).

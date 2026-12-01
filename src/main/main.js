@@ -144,6 +144,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('sound:set', (_e, v) => { engine.setSoundStyle(v); return { ok: true, value: engine.soundStyle() }; });
     ipcMain.handle('post:remove', (_e, id) => engine.removePost(Number(id)));
     ipcMain.handle('gemini:remove', () => engine.removeGeminiPosts());
+    ipcMain.handle('images:deleteAll', (_e, includeExport) => engine.deleteAllImages({ includeExport: !!includeExport }));
     ipcMain.handle('account:detect', () => engine.detectAccount());
     ipcMain.handle('account:reset', async (_e, name) => {
       const r = engine.resetForNewAccount(name);

@@ -268,7 +268,7 @@ class Store {
 
   // Last day that has planned posts (continuous generation adds the day after it).
   lastPlannedDay() {
-    const row = this.db.prepare('SELECT MAX(day) AS d FROM posts WHERE status NOT IN (\'missed\', \'cancelled\')').get();
+    const row = this.db.prepare('SELECT MAX(day) AS d FROM posts WHERE status NOT IN (\'missed\', \'cancelled\', \'removed\')').get();
     return row && row.d ? row.d : null;
   }
 

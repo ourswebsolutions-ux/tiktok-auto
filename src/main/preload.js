@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   setSchedulingMode: (mode) => ipcRenderer.invoke('mode:set', mode),
   removePost: (id) => ipcRenderer.invoke('post:remove', id),
   removeGeminiPosts: () => ipcRenderer.invoke('gemini:remove'),
+  deleteAllImages: (includeExport) => ipcRenderer.invoke('images:deleteAll', includeExport),
   detectAccount: () => ipcRenderer.invoke('account:detect'),
   resetAccount: (name) => ipcRenderer.invoke('account:reset', name),
   recommendTimes: () => ipcRenderer.invoke('times:recommend'),

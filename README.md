@@ -95,6 +95,10 @@ caption, hashtags and music keywords are written for that image. ChatGPT's image
   or uploaded.
 - **Remove Gemini-generated Posts:** removes all Gemini-made posts that are not on TikTok (with their image files);
   ChatGPT posts and posts already on TikTok are not touched.
+- **Delete All Generated Images:** start completely fresh - deletes every generated image file and all posts that
+  are not on TikTok yet (optionally also the copies in the Export folder). The history of posts already on TikTok,
+  prompts and settings are kept; the planned posting slots are filled again by new ChatGPT images. Turn off Generate
+  images / Auto upload (and the cycle) first.
 - **Reset for New TikTok Account:** log in to the new account in Chrome first. The app reads which account is logged
   in, refuses if it is still the previous one, and after your confirmation queues every post that was on the previous
   account again for the new account and starts right away: the first post is published immediately, the rest are
