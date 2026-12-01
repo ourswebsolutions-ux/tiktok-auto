@@ -107,6 +107,9 @@ const URDU_SOUND_QUERIES = [
 ];
 const URDU_TOPIC_WORDS = ['urdu', 'motivation', 'motivational', 'speech', 'quotes', 'poetry', 'zindagi', 'kamyabi', 'inspirational', 'success'];
 const MIN_SPOKEN_SOUND_USES = 2000; // spoken clips are used less often than songs
+// Urdu sound: TikTok's sound search for exactly this phrase; one sound of the result list is picked at random.
+// (Nothing from ChatGPT is used for the Urdu sound.)
+const URDU_SOUND_SEARCH = 'motivation deep lines in urdu';
 
 function shuffle(list) {
   const a = [...list];
@@ -140,6 +143,18 @@ function rankSounds(candidates, { keywords, topicKeywords, recentSounds, style =
     })
     .filter((c) => c.relevance > 0)
     .sort((a, b) => b.score - a.score);
+}
+
+// Every sound in the result list of the Urdu search, in random order (sounds used recently go last, so each post
+// gets different lines). Only sounds TikTok allows to be used are kept.
+function pickUrduSounds(candidates, recentSounds = []) {
+  const recent = new Set(recentSounds.map((x) => normalize(x)));
+  const list = [...candidates.values()]
+    .filter((c) => c.shootingAllowed && c.reusable && c.sources.some((x) => x.source.startsWith('search:')))
+    .map((c) => ({ ...c, query: URDU_SOUND_SEARCH, relevance: 1 }));
+  const fresh = shuffle(list.filter((c) => !recent.has(normalize(`${c.title} - ${c.author}`))));
+  const used = shuffle(list.filter((c) => recent.has(normalize(`${c.title} - ${c.author}`))));
+  return [...fresh, ...used];
 }
 
 async function soundPanel(page) {
@@ -225,7 +240,7 @@ async function trySelectSound(page, cand, log) {
 // If nothing suitable can be attached, the post goes out without an added sound.
 async function attachSound(page, { keywords: musicKeywords, topicKeywords: postTopics, recentSounds, log, style = 'urdu' }) {
   const urdu = style === 'urdu';
-  const keywords = urdu ? shuffle(URDU_SOUND_QUERIES).slice(0, 3) : musicKeywords;
+  const keywords = urdu ? [URDU_SOUND_SEARCH] : musicKeywords;
   const topicKeywords = urdu ? URDU_TOPIC_WORDS : postTopics;
   const candidates = new Map();
   const onResponse = async (r) => {
@@ -240,24 +255,33 @@ async function attachSound(page, { keywords: musicKeywords, topicKeywords: postT
   page.on('response', onResponse);
   try {
     const panel = await openSoundPanel(page);
-    // TikTok loads the sounds recommended for the uploaded photo (wait for them, up to 45 s on slow internet).
-    await waitUntil(page, () => candidates.size > 0, { timeout: 45000, label: 'TikTok sound recommendations', site: SITE }).catch(() => {});
+    if (!urdu) {
+      // TikTok loads the sounds recommended for the uploaded photo (wait for them, up to 45 s on slow internet).
+      await waitUntil(page, () => candidates.size > 0, { timeout: 45000, label: 'TikTok sound recommendations', site: SITE }).catch(() => {});
+    } else {
+      candidates.clear(); // Urdu: only the search results count, not TikTok's general suggestions
+    }
     for (const kw of keywords.slice(0, 3)) {
       // eslint-disable-next-line no-await-in-loop
       await searchSounds(page, panel, kw);
     }
-    const ranked = rankSounds(candidates, { keywords, topicKeywords, recentSounds, style });
-    log.info(`${urdu ? 'Urdu motivational' : 'Music'} sound candidates with verified popularity: ${ranked.length} (of ${candidates.size} seen).`);
-    // Urdu lines: a random one of the 8 best matches (variety); music: best match first.
-    const order = urdu ? shuffle(ranked.slice(0, 8)) : ranked.slice(0, 5);
+    // Urdu: a random sound from the list TikTok shows for "motivation deep lines in urdu" (a few tries if one is
+    // not usable); music: the best mood match first.
+    const ranked = urdu ? pickUrduSounds(candidates, recentSounds) : rankSounds(candidates, { keywords, topicKeywords, recentSounds, style });
+    log.info(urdu
+      ? `TikTok search "${URDU_SOUND_SEARCH}": ${ranked.length} sounds in the list - picking one at random.`
+      : `Music sound candidates with verified popularity: ${ranked.length} (of ${candidates.size} seen).`);
+    const order = ranked.slice(0, 5);
     for (const cand of order) {
-      log.info(`Trying sound "${cand.title}" by ${cand.author} (used in ${fmtCount(cand.userCount)} videos, relevance ${cand.relevance.toFixed(1)}).`);
+      log.info(`Trying sound "${cand.title}" by ${cand.author} (used in ${fmtCount(cand.userCount)} videos${urdu ? ', random pick' : `, relevance ${cand.relevance.toFixed(1)}`}).`);
       // eslint-disable-next-line no-await-in-loop
       if (await trySelectSound(page, cand, log)) {
         const via = cand.sources.some((s) => s.source.startsWith('search:')) ? `TikTok search for "${cand.sources.find((s) => s.source.startsWith('search:')).source.slice(7)}"` : 'TikTok recommendation for this photo';
         return {
           title: `${cand.title} - ${cand.author}`,
-          evidence: `${urdu ? 'Urdu motivational sound - ' : ''}Used in ${fmtCount(cand.userCount)} TikTok videos (TikTok sound data); matched via ${via}`,
+          evidence: urdu
+            ? `Urdu motivation - random pick from TikTok search "${URDU_SOUND_SEARCH}" (used in ${fmtCount(cand.userCount)} videos)`
+            : `Used in ${fmtCount(cand.userCount)} TikTok videos (TikTok sound data); matched via ${via}`,
         };
       }
     }
@@ -620,4 +644,4 @@ async function readFollowerActivity(page) {
   return found.length ? { hours: found[found.length - 1], source: 'TikTok Studio follower activity' } : null;
 }
 
-module.exports = { checkTikTok, detectAccount, readFollowerActivity, publishPhotoPost, rankSounds, URDU_SOUND_QUERIES, collectMusic, tiktokScheduleTime, tzOffsetMinutes, wallClock, MIN_SOUND_USES };
+module.exports = { checkTikTok, detectAccount, readFollowerActivity, publishPhotoPost, rankSounds, pickUrduSounds, URDU_SOUND_SEARCH, URDU_SOUND_QUERIES, collectMusic, tiktokScheduleTime, tzOffsetMinutes, wallClock, MIN_SOUND_USES };

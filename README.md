@@ -93,17 +93,19 @@ caption, hashtags and music keywords are written for that image. ChatGPT's image
 
 ## TikTok account & posting times
 
-- **Remove** (in the posting schedule): removes one unwanted post - its image is deleted and it is never scheduled
-  or uploaded.
+- **Remove** (in the posting schedule): removes one unwanted post at once (no confirmation) - its image is deleted
+  and it is never scheduled or uploaded.
+- **View an image:** click a thumbnail in the posting schedule to see the image full size with its title, caption and
+  hashtags; ‹ › (or the arrow keys) go to the previous / next image, Esc or a click outside closes it.
 - **Remove Gemini-generated Posts:** removes all Gemini-made posts that are not on TikTok (with their image files);
   ChatGPT posts and posts already on TikTok are not touched.
 - **Delete All Generated Images:** start completely fresh - deletes every generated image file and all posts that
   are not on TikTok yet (optionally also the copies in the Export folder). The history of posts already on TikTok,
   prompts and settings are kept; the planned posting slots are filled again by new ChatGPT images. Turn off Generate
   images / Auto upload (and the cycle) first.
-- **Reset for New TikTok Account:** log in to the new account in Chrome first. The app reads which account is logged
-  in, refuses if it is still the previous one, and after your confirmation queues every post that was on the previous
-  account again for the new account and starts right away: the first post is published immediately, the rest are
+- **Reset for New TikTok Account:** log in to the new account in Chrome first, then click Reset. It resets at once –
+  no TikTok check and no confirmation dialog – queues every post that was on the previous account again for the new
+  account and starts right away: the first post is published immediately, the rest are
   scheduled from today at the daily quantity (posts of the previous account no longer count), and *Auto upload* is
   switched on (or the automation cycle takes over if it is running). The previous account's history is kept (and no longer
   counted), generated images and settings are kept.
@@ -244,11 +246,9 @@ The app runs two workers at the same time, each in its own Chrome tab:
 
 The *Sound* setting on the dashboard selects what is attached to each post:
 
-- **Urdu motivation** (default): spoken Urdu motivational lines. The TikTok sound library is searched with 3 random
-  Urdu motivation phrases ("urdu motivation", "motivational speech urdu", "urdu poetry motivation", ...); sounds that
-  TikTok marks as spoken (human voice) and Urdu/Hindi are preferred, and a **random** one of the best matches is used
-  so posts get different lines. Recently used sounds are skipped; popularity must still be verifiable (at least
-  2,000 videos).
+- **Urdu motivation** (default): TikTok's sound search is opened with **"motivation deep lines in urdu"** and a
+  **random** sound from the list TikTok shows is used for every post (nothing from ChatGPT). Recently used sounds are
+  only picked again when nothing else is left; sounds TikTok does not allow to be used are skipped.
 - **Music**: background music that fits the post's mood, as described below.
 
 ### Music

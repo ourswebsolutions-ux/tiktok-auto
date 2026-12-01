@@ -175,18 +175,14 @@ function AccountCard({ state, onNotice, refresh }) {
   const acct = state.account || { name: 'default' };
   const pt = state.postingTimes;
   const times = (pt && pt.times) || [];
-  const shown = acct.name === 'default' ? 'first account' : `@${acct.name}`;
+  const shown = acct.name === 'default' ? 'first account' : /^account-\d+$/.test(acct.name) ? 'new account (after reset)' : `@${acct.name}`;
 
   const reset = async () => {
+    // Resets at once: no TikTok check and no confirmation. Posts go to whatever account is logged in in Chrome.
     setBusy('reset');
     try {
-      const d = await window.api.detectAccount();
-      const detected = d && d.ok ? d.detected : null;
-      if (detected && detected === acct.name) { onNotice({ tone: 'warn', title: `Chrome is still logged in to @${detected}. Log in to the new TikTok account in Chrome first.` }); return; }
-      const who = detected ? `@${detected}` : 'the account now logged in in Chrome (it could not be read automatically)';
-      if (!window.confirm(`Reset for a new TikTok account?\n\nNew account: ${who}\nPrevious account: ${shown}\n\nAll posts already scheduled/published on the previous account are queued again for the new account. The previous account's history is kept, generated images are NOT deleted, settings stay the same.`)) return;
-      const r = await window.api.resetAccount(detected || '');
-      onNotice(r.ok ? { tone: 'ok', title: `Ready for @${r.account}: ${r.requeued} post(s) queued again, ${r.pending} pending post(s) re-planned.` } : { tone: 'warn', title: r.message });
+      const r = await window.api.resetAccount('');
+      onNotice(r.ok ? { tone: 'ok', title: `Reset done: ${r.requeued} post(s) queued again, ${r.pending} pending post(s) re-planned - publishing starts now.` } : { tone: 'warn', title: r.message });
     } finally { setBusy(''); refresh(); }
   };
 
@@ -218,7 +214,7 @@ function AccountCard({ state, onNotice, refresh }) {
         <div>
           <label>Current TikTok account</label>
           <p><strong>{shown}</strong>{acct.detected && acct.detected !== acct.name ? <span className="muted"> · last detected in Chrome: @{acct.detected}</span> : null}</p>
-          <button className="btn small" disabled={!!busy} onClick={reset}>{busy === 'reset' ? 'Checking Chrome...' : 'Reset for New TikTok Account'}</button>
+          <button className="btn small" disabled={!!busy} onClick={reset}>{busy === 'reset' ? 'Resetting...' : 'Reset for New TikTok Account'}</button>
         </div>
         <div>
           <label>Clean-up</label>
@@ -357,6 +353,42 @@ function PromptItem({ prompt, onSave, onDelete }) {
   );
 }
 
+// Full-size view of a post's image: click outside / Esc closes, arrows go to the previous / next image.
+function ImageViewer({ posts, id, onChange, onClose }) {
+  const withImg = posts.filter((p) => p.image_path);
+  const i = withImg.findIndex((p) => p.id === id);
+  const p = withImg[i];
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+      if (e.key === 'ArrowLeft' && i > 0) onChange(withImg[i - 1].id);
+      if (e.key === 'ArrowRight' && i < withImg.length - 1) onChange(withImg[i + 1].id);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+  if (!p) return null;
+  const t = p.published_at || p.slot_at || p.scheduled_at;
+  return (
+    <div className="viewer" role="dialog" aria-modal="true" aria-label="Post image" onClick={onClose}>
+      <div className="viewer-body" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="viewer-close" aria-label="Close" onClick={onClose}>×</button>
+        <div className="viewer-stage">
+          <button type="button" className="viewer-nav" aria-label="Previous image" disabled={i <= 0} onClick={() => onChange(withImg[i - 1].id)}>‹</button>
+          <img className="viewer-img" src={fileUrl(p.image_path)} alt={p.title || p.idea || 'Generated image'} />
+          <button type="button" className="viewer-nav" aria-label="Next image" disabled={i >= withImg.length - 1} onClick={() => onChange(withImg[i + 1].id)}>›</button>
+        </div>
+        <div className="viewer-info">
+          <span className="muted">{fmtDate(t)} · {fmtTime(t)} · {i + 1} / {withImg.length}</span>
+          {p.title && <strong>{p.title}</strong>}
+          {p.caption && <span>{p.caption}</span>}
+          {p.hashtags && p.hashtags.length > 0 && <span className="tags">{p.hashtags.join(' ')}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [state, setState] = useState(null);
   const [newPrompt, setNewPrompt] = useState('');
@@ -366,6 +398,7 @@ export default function App() {
   const [showAll, setShowAll] = useState(false);
   const [tabsInput, setTabsInput] = useState('');
   const [zipBusy, setZipBusy] = useState(false);
+  const [viewer, setViewer] = useState(null); // post id shown full size
   const [zipMsg, setZipMsg] = useState('');
 
   const refresh = useCallback(async () => {
@@ -635,7 +668,13 @@ export default function App() {
                     <tr key={h.id}>
                       <td className="nowrap">{fmtDate(t)}</td>
                       <td className="nowrap">{fmtTime(t)}</td>
-                      <td>{h.image_path ? <img className="thumb" src={fileUrl(h.image_path)} alt="" loading="lazy" /> : <span className="thumb empty-thumb" />}</td>
+                      <td>{h.image_path
+                        ? (
+                          <button type="button" className="thumb-btn" title="Click to view the image" aria-label={`View image of post ${h.id}`} onClick={() => setViewer(h.id)}>
+                            <img className="thumb" src={fileUrl(h.image_path)} alt="" loading="lazy" />
+                          </button>
+                        )
+                        : <span className="thumb empty-thumb" />}</td>
                       <td className="caption"><div className="cap">
                         {h.title && <strong>{h.title}</strong>}
                         <span>{h.caption || <em className="muted">Image will be generated automatically</em>}</span>
@@ -650,7 +689,6 @@ export default function App() {
                             className="btn small danger"
                             title="Remove this post - it will never be scheduled or uploaded"
                             onClick={async () => {
-                              if (!window.confirm('Remove this post? Its image is deleted and it will never be scheduled or uploaded.')) return;
                               const r = await api.removePost(h.id);
                               if (!r.ok) setNotice({ tone: 'warn', title: r.message });
                               refresh();
@@ -665,6 +703,9 @@ export default function App() {
                 })}
               </tbody>
             </table>
+            {viewer !== null && (
+              <ImageViewer posts={showAll ? state.history : state.history.slice(0, 5)} id={viewer} onChange={setViewer} onClose={() => setViewer(null)} />
+            )}
             {state.history.length > 5 && (
               <button className="link more" onClick={() => setShowAll((v) => !v)}>
                 {showAll ? 'Show less' : `Show all (${state.history.length})`}
