@@ -10,6 +10,7 @@
 
 const {
   NeedsHumanError, UiError, sleep, normalize, waitUntil, visible, detectChallenge, wordSet, safeClick, gotoSafe, ActivityMonitor, waitActive,
+  ScheduleLimitError, SCHEDULE_LIMIT_RE,
 } = require('./util');
 
 const UPLOAD_URL = 'https://www.tiktok.com/tiktokstudio/upload?from=webapp';
@@ -445,6 +446,9 @@ async function setSchedule(page, whenMs, log) {
   const gotTime = await pickerValue(page, 'Select time');
   if (gotTime !== wantTime) throw new UiError('TikTok schedule time is "' + gotTime + '", expected "' + wantTime + '" (TikTok clock: ' + (tz || 'unknown timezone') + ')');
   if (!(await radio.isChecked())) throw new UiError('TikTok "Schedule" option did not stay selected');
+  // TikTok shows a message here when its schedule is already full: stop before uploading anything else.
+  const limitText = (await page.evaluate(() => document.body.innerText).catch(() => '')).match(SCHEDULE_LIMIT_RE);
+  if (limitText) throw new ScheduleLimitError(`TikTok scheduling limit: "${limitText[0]}"`);
   return wantDate + ' ' + wantTime;
 }
 
@@ -469,6 +473,7 @@ async function clickPostAndConfirm(page, shouldAbort, buttonName = 'Post', monit
     const confirm = page.locator('.TUXModal-overlay, [role=dialog]').getByRole('button', { name: /^(post now|post anyway|continue|confirm)$/i });
     if (await visible(confirm)) { await confirm.first().click().catch(() => {}); return null; }
     const text = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (SCHEDULE_LIMIT_RE.test(text)) return { ok: false, limit: true, message: (text.match(SCHEDULE_LIMIT_RE) || [''])[0] };
     if (FAIL_RE.test(text)) return { ok: false, message: (text.match(FAIL_RE) || [''])[0] };
     if (page.url() !== startUrl && /tiktokstudio\/(content|post)/.test(page.url())) return { ok: true, signal: 'redirected to Posts page' };
     if (SUCCESS_RE.test(text)) return { ok: true, signal: (text.match(SUCCESS_RE) || [''])[0] };
@@ -543,6 +548,7 @@ async function publishWithMonitor(page, post, { log, shouldAbort, recentSounds, 
   // No Posts-list search: scheduled posts are not listed there before their time anyway.
   const when = scheduledFor ? ` (scheduled on TikTok for ${scheduledFor})` : '';
   if (res.ok) return { published: true, signal: `${res.signal || 'confirmed by TikTok'}${when}`, sound, scheduledFor };
+  if (res.limit) return { published: false, limitReached: true, message: `TikTok scheduling limit: "${res.message}"`, sound };
   return {
     published: false,
     failedAfterClick: true,
@@ -552,4 +558,66 @@ async function publishWithMonitor(page, post, { log, shouldAbort, recentSounds, 
   };
 }
 
-module.exports = { checkTikTok, publishPhotoPost, rankSounds, URDU_SOUND_QUERIES, collectMusic, tiktokScheduleTime, tzOffsetMinutes, wallClock, MIN_SOUND_USES };
+// ---------- account identity ----------
+// The TikTok account logged in in this Chrome (e.g. "myaccount"), or null when it cannot be read / not logged in.
+async function detectAccount(page) {
+  await gotoSafe(page, 'https://www.tiktok.com/tiktokstudio');
+  await waitUntil(page, async () => /tiktok\.com\/login/.test(page.url())
+    || (await page.locator('a[href*="/@"]').count()) > 0
+    || (await page.evaluate(() => !!document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__')).catch(() => false)),
+  { timeout: 120000, label: 'TikTok Studio', site: SITE }).catch(() => {});
+  if (/tiktok\.com\/login/.test(page.url())) return null;
+  return page.evaluate(() => {
+    // 1) TikTok's page data (user of the session)
+    try {
+      const raw = document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      const scope = raw && JSON.parse(raw.textContent).__DEFAULT_SCOPE__;
+      const user = scope && scope['webapp.app-context'] && scope['webapp.app-context'].user;
+      if (user && user.uniqueId) return user.uniqueId;
+    } catch (_) { /* fall through */ }
+    // 2) profile link in TikTok Studio's header / sidebar
+    const link = [...document.querySelectorAll('a[href*="tiktok.com/@"], a[href^="/@"]')].map((a) => a.getAttribute('href')).find(Boolean);
+    const m = link && link.match(/\/@([A-Za-z0-9._]+)/);
+    return m ? m[1] : null;
+  }).catch(() => null);
+}
+
+// ---------- audience activity (TikTok Studio > Analytics > Followers) ----------
+// Returns { hours: [24 numbers], source } from TikTok's own follower-activity data, or null when TikTok does not
+// provide it for this account (e.g. too few followers). Never invents data.
+async function readFollowerActivity(page) {
+  const found = [];
+  const onResponse = async (r) => {
+    if (!/analytics|insight|follower/i.test(r.url())) return;
+    try {
+      const json = await r.json();
+      const walk = (n, d) => {
+        if (!n || typeof n !== 'object' || d > 8) return;
+        if (Array.isArray(n)) {
+          const nums = n.map((x) => (typeof x === 'number' ? x : x && typeof x === 'object' ? Number(x.value ?? x.count ?? x.active ?? x.num) : NaN));
+          const hours = n.map((x) => (x && typeof x === 'object' ? Number(x.hour ?? x.key ?? x.time) : NaN));
+          if (n.length === 24 && nums.every((v) => Number.isFinite(v))) {
+            const ordered = hours.every((h) => Number.isInteger(h) && h >= 0 && h < 24) ? Array.from({ length: 24 }, (_, h) => nums[hours.indexOf(h)] || 0) : nums;
+            if (ordered.some((v) => v > 0)) found.push(ordered);
+          }
+          n.forEach((x) => walk(x, d + 1));
+          return;
+        }
+        Object.values(n).forEach((x) => walk(x, d + 1));
+      };
+      walk(json, 0);
+    } catch (_) { /* not JSON */ }
+  };
+  page.on('response', onResponse);
+  try {
+    await gotoSafe(page, 'https://www.tiktok.com/tiktokstudio/analytics/followers');
+    assertNotLoginPage(page);
+    // Give the analytics page time to load its charts (slow internet: up to 90 s).
+    await waitUntil(page, () => found.length > 0, { timeout: 90000, label: 'TikTok follower activity', site: SITE }).catch((e) => { if (e instanceof NeedsHumanError) throw e; });
+  } finally {
+    page.off('response', onResponse);
+  }
+  return found.length ? { hours: found[found.length - 1], source: 'TikTok Studio follower activity' } : null;
+}
+
+module.exports = { checkTikTok, detectAccount, readFollowerActivity, publishPhotoPost, rankSounds, URDU_SOUND_QUERIES, collectMusic, tiktokScheduleTime, tzOffsetMinutes, wallClock, MIN_SOUND_USES };

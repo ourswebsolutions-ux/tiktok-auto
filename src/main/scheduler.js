@@ -44,7 +44,15 @@ function planTimes(count, from, to, { minGap = MIN_GAP_MS, rand = Math.random } 
  *  - totalAttempts:  all posts created for that day (caps replacements of failed posts)
  * Returns { add: [timestamps], remove: [postIds] }.
  */
-function planDay({ day, target, existingActive, totalAttempts, now, rand }) {
+// "HH:MM" in Pakistan Standard Time (UTC+5, no daylight saving) on a given day -> timestamp.
+const PKT_OFFSET_MIN = 5 * 60;
+function pktTime(day, hhmm) {
+  const [y, m, d] = day.split('-').map(Number);
+  const [hh, mm] = String(hhmm).split(':').map(Number);
+  return Date.UTC(y, m - 1, d, hh, mm || 0) - PKT_OFFSET_MIN * 60 * 1000;
+}
+
+function planDay({ day, target, existingActive, totalAttempts, now, rand, fixedTimes }) {
   target = Math.max(0, Math.min(MAX_DAILY, Number(target) || 0));
   const result = { add: [], remove: [] };
   const need = target - existingActive.length;
@@ -59,13 +67,23 @@ function planDay({ day, target, existingActive, totalAttempts, now, rand }) {
   const count = Math.min(need, allowed);
   if (!count) return result;
 
+  // Confirmed posting times (PKT): use exactly those times; any extra posts are spread as usual.
+  if (fixedTimes && fixedTimes.length) {
+    const taken = existingActive.map((p) => p.slot_at || p.scheduled_at || 0);
+    const fixed = fixedTimes.map((t) => pktTime(day, t)).sort((a, b) => a - b)
+      .filter((t) => t > now + 2 * 60 * 1000 && !taken.some((x) => Math.abs(x - t) < 15 * 60 * 1000))
+      .slice(0, count);
+    result.add = fixed;
+    if (fixed.length >= count || fixedTimes.length >= target) return result;
+  }
+
   const lastActive = existingActive.reduce((m, p) => Math.max(m, p.published_at || p.scheduled_at || 0), 0);
   // Whole day (00:00-23:55); when started mid-day, the remaining posts are spread over the remaining hours.
   const from = Math.max(now + 2 * 60 * 1000, atLocal(day, 0), lastActive ? lastActive + MIN_GAP_MS : 0);
   const to = atLocal(day, DAY_END_MIN);
   if (to <= from) return result;
-  result.add = planTimes(count, from, to, { rand });
+  result.add = result.add.concat(planTimes(count - result.add.length, from, to, { rand })).sort((a, b) => a - b);
   return result;
 }
 
-module.exports = { dayKey, atLocal, planTimes, planDay, MIN_GAP_MS, MAX_DAILY };
+module.exports = { dayKey, atLocal, planTimes, planDay, pktTime, MIN_GAP_MS, MAX_DAILY };

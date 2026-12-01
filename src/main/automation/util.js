@@ -13,6 +13,13 @@ class RateLimitError extends Error {
 class UiError extends Error { // site UI did not look/behave as expected
   constructor(message) { super(message); this.name = 'UiError'; }
 }
+// TikTok says its schedule is full (its own limit) - stop scheduling, do not retry in a loop.
+class ScheduleLimitError extends Error {
+  constructor(message) { super(message); this.name = 'ScheduleLimitError'; }
+}
+// TikTok's own wording for a full schedule / too many scheduled posts.
+const SCHEDULE_LIMIT_RE = /(reached|hit|exceeded?)\b[^.]{0,50}\b(limit|maximum|max)\b[^.]{0,50}schedul|schedul[^.]{0,60}\b(limit|maximum|max)\b[^.]{0,30}(reached|exceeded)|can only (have|schedule) (up to )?\d+[^.]{0,30}(posts?|videos?)|too many scheduled|maximum (number of )?scheduled/i;
+
 class AbortedError extends Error {
   constructor() { super('Automation stopped'); this.name = 'AbortedError'; }
 }
@@ -189,7 +196,7 @@ async function screenshot(page, dir, name) {
 }
 
 module.exports = {
-  NeedsHumanError, RateLimitError, UiError, AbortedError,
+  NeedsHumanError, RateLimitError, UiError, AbortedError, ScheduleLimitError, SCHEDULE_LIMIT_RE,
   sleep, normalize, wordSet, jaccard, sha256, captionKey,
   detectChallenge, waitUntil, visible, safeClick, gotoSafe, screenshot, ActivityMonitor, waitActive,
 };

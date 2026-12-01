@@ -513,3 +513,158 @@ test('warmup: comments only with approval, only the short options, never rapid-f
   w.lastCommentAt = Date.now();
   assert.match((await w.comment('current', 'Nice', { approved: true })).message, /wait/);
 });
+
+// ---------- ChatGPT only, post management, new-account reset, posting times, TikTok capacity, cycle ----------
+const pngFile = (dir, name) => { const p = path.join(dir, name); const b = Buffer.alloc(32); b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); b.writeUInt32BE(941, 16); b.writeUInt32BE(1672, 20); fs.writeFileSync(p, b); return p; };
+const geminiJpg = (dir, name) => { const p = path.join(dir, name); fs.writeFileSync(p, Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x05, 0x60, 0x03, 0x00, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9])); return p; };
+
+test('remove one pending post: gone from every queue, its image deleted, others untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-'));
+  const store = new Store(tmpDb());
+  const engine = makeEngine(store);
+  const now = Date.now();
+  const a = store.createPost(dayKey(), now - 1000);
+  const b = store.createPost(dayKey(), now - 500);
+  store.updatePost(a, { status: 'ready', caption: 'bad', image_path: pngFile(dir, 'a.png') });
+  store.updatePost(b, { status: 'ready', caption: 'good', image_path: pngFile(dir, 'b.png') });
+  assert.ok(engine.removePost(a).ok);
+  assert.strictEqual(store.getPost(a).status, 'removed');
+  assert.ok(!fs.existsSync(path.join(dir, 'a.png')), 'image file deleted');
+  assert.ok(fs.existsSync(path.join(dir, 'b.png')), 'other post untouched');
+  assert.strictEqual(store.nextToUpload(now + 1e9, { maxSlot: now + 1e9 }).id, b, 'removed post is never uploaded');
+  assert.ok(!store.history().some((h) => h.id === a), 'not shown in the pending list');
+  store.updatePost(b, { status: 'uploading' });
+  assert.strictEqual(engine.removePost(b).ok, false, 'a post being uploaded right now is not removed');
+  store.close();
+});
+
+test('Gemini clean-up: Gemini posts detected from their image, removed in bulk; ChatGPT posts never touched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gm-'));
+  const store = new Store(tmpDb());
+  const engine = makeEngine(store);
+  const g = store.createPost(dayKey(), Date.now() + 3600e3);
+  const c = store.createPost(dayKey(), Date.now() + 7200e3);
+  const gPublished = store.createPost(dayKey(), Date.now() - 3600e3);
+  store.updatePost(g, { status: 'ready', caption: 'g', image_path: geminiJpg(dir, 'g.jpg') });
+  store.updatePost(c, { status: 'ready', caption: 'c', image_path: pngFile(dir, 'c.png') });
+  store.updatePost(gPublished, { status: 'published', caption: 'gp', image_path: geminiJpg(dir, 'gp.jpg') });
+  engine.backfillProviders();
+  assert.strictEqual(store.getPost(g).ai_provider, 'gemini');
+  assert.strictEqual(store.getPost(c).ai_provider, 'chatgpt');
+  assert.strictEqual(engine.removeGeminiPosts().removed, 1);
+  assert.strictEqual(store.getPost(g).status, 'removed');
+  assert.strictEqual(store.getPost(c).status, 'ready', 'ChatGPT post kept');
+  assert.ok(fs.existsSync(path.join(dir, 'c.png')));
+  assert.strictEqual(store.getPost(gPublished).status, 'published', 'history of posts already on TikTok is kept');
+  assert.strictEqual(engine.aiProvider(), 'chatgpt', 'ChatGPT is the only generator');
+  store.close();
+});
+
+test('reset for a new TikTok account: content queued again, images kept, old history kept, new account starts clean', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
+  const store = new Store(tmpDb());
+  store.setSetting('daily_quantity', '3');
+  const engine = makeEngine(store);
+  const now = Date.now();
+  const img = pngFile(dir, 'p.png');
+  const pub = store.createPost(dayKey(), now - 7200e3);
+  store.updatePost(pub, { status: 'published', caption: 'hello', caption_key: 'k1', image_path: img, published_at: now - 7200e3 });
+  const sch = store.createPost(dayKey(), now + 7200e3);
+  store.updatePost(sch, { status: 'tiktok_scheduled', caption: 'world', caption_key: 'k2', image_path: pngFile(dir, 'q.png'), published_at: now + 7200e3 });
+  assert.strictEqual(engine.resetForNewAccount('default').ok, false, 'refuses when the same account is still logged in');
+  const r = engine.resetForNewAccount('newaccount');
+  assert.ok(r.ok);
+  assert.strictEqual(r.requeued, 2);
+  assert.strictEqual(engine.currentAccount(), 'newaccount');
+  assert.strictEqual(store.getPost(pub).status, 'published', 'previous account history kept');
+  const clones = store.postsWithStatus(['ready']);
+  assert.strictEqual(clones.length, 2);
+  assert.ok(clones.every((p) => (p.slot_at || p.scheduled_at) > now), 'scheduled again from now');
+  assert.ok(fs.existsSync(img), 'generated images are not deleted');
+  assert.strictEqual(store.stats(dayKey(), 'newaccount').totalPublished, 0, 'new account starts with a clean history');
+  assert.strictEqual(store.stats(dayKey(), 'default').totalPublished, 1);
+  const clone = clones.find((p) => p.caption === 'hello');
+  store.updatePost(clone.id, { status: 'posting', tiktok_account: 'newaccount' });
+  assert.strictEqual(store.getPost(clone.id).status, 'posting', 'same caption may be posted once per account');
+  store.close();
+});
+
+test('posting times: TikTok analytics first, PKT fallback otherwise, used exactly by the planner', () => {
+  const { pickPostingTimes } = require('../src/main/engine');
+  const fallback = pickPostingTimes(null, 5);
+  assert.strictEqual(fallback.length, 5);
+  assert.ok(fallback.includes('20:00') && fallback.includes('13:00'), 'evening + lunch peaks for Pakistan');
+  const hours = Array.from({ length: 24 }, (_, h) => (h === 21 ? 100 : h === 22 ? 95 : h === 14 ? 80 : h === 9 ? 60 : 1));
+  assert.deepStrictEqual(pickPostingTimes(hours, 3), ['09:00', '14:00', '21:00'], 'most active hours, at least 2 h apart');
+  const day = '2026-12-02';
+  const r = planDay({ day, target: 3, existingActive: [], totalAttempts: 0, now: Date.UTC(2026, 11, 1), fixedTimes: ['09:00', '14:00', '21:00'] });
+  assert.deepStrictEqual(r.add.map((t) => new Date(t + 5 * 3600e3).toISOString().slice(11, 16)), ['09:00', '14:00', '21:00'], 'times are PKT');
+});
+
+test("TikTok's own scheduling limit: detected, post kept, scheduling stops (no retry loop) and resumes when there is room", async () => {
+  const { SCHEDULE_LIMIT_RE } = require('../src/main/automation/util');
+  assert.ok(SCHEDULE_LIMIT_RE.test('You have reached the maximum number of scheduled posts'));
+  assert.ok(!SCHEDULE_LIMIT_RE.test('Your video has been scheduled'));
+  const tiktokMod = require('../src/main/automation/tiktok');
+  const original = tiktokMod.publishPhotoPost;
+  tiktokMod.publishPhotoPost = async () => ({ published: false, limitReached: true, message: 'TikTok scheduling limit: "maximum number of scheduled posts"' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-'));
+  const store = new Store(tmpDb());
+  store.setSetting('daily_quantity', '5');
+  store.setSetting('scheduling_mode', 'tiktok');
+  store.setSetting('upload_enabled', '1');
+  const page = { isClosed: () => false };
+  const engine = new (require('../src/main/engine').Engine)({ store, chrome: { isConnected: () => true, newPage: async () => page, closePage: async () => {} }, dirs: { screenshots: dir }, log: quietLog });
+  const id = store.createPost(dayKey(), Date.now() + 3 * 3600e3);
+  store.updatePost(id, { status: 'ready', caption: 'c', image_path: pngFile(dir, 'x.png') });
+  try {
+    await engine.uploadOne(store.getPost(id));
+  } finally { tiktokMod.publishPhotoPost = original; }
+  assert.strictEqual(store.getPost(id).status, 'ready', 'not posted, kept for later');
+  assert.strictEqual(engine.capacity().full, true);
+  let picked = 'x';
+  const realRun = engine.runWorker.bind(engine);
+  engine.runWorker = async (key, pick) => { picked = pick(); };
+  engine.runUploadWorker();
+  assert.strictEqual(picked, null, 'no further uploads while TikTok is full');
+  store.setSetting('capacity_full_at', String(Date.now() - 61 * 60e3));
+  engine.runUploadWorker();
+  assert.ok(picked && picked.id === id, 'tries again after the hourly re-check');
+  engine.runWorker = realRun;
+  store.close();
+});
+
+test('automation cycle: schedules while TikTok has room, generates when full or empty, then schedules again', async () => {
+  const { decidePhase } = require('../src/main/engine');
+  assert.strictEqual(decidePhase({ capacityAvailable: true, readyCount: 8, prev: 'scheduling' }), 'scheduling');
+  assert.strictEqual(decidePhase({ capacityAvailable: false, readyCount: 8, prev: 'scheduling' }), 'generating', 'TikTok full -> generate');
+  assert.strictEqual(decidePhase({ capacityAvailable: true, readyCount: 0, prev: 'scheduling' }), 'generating', 'nothing ready -> generate');
+  assert.strictEqual(decidePhase({ capacityAvailable: true, readyCount: 2, prev: 'generating', target: 6 }), 'generating', 'builds a small reserve first');
+  assert.strictEqual(decidePhase({ capacityAvailable: true, readyCount: 6, prev: 'generating', target: 6 }), 'scheduling', 'room again -> schedule');
+
+  const store = new Store(tmpDb());
+  store.addPrompt('p');
+  store.setSetting('daily_quantity', '3');
+  const engine = new (require('../src/main/engine').Engine)({ store, chrome: { isConnected: () => true, connect: async () => {}, newPage: async () => ({ isClosed: () => false }), closePage: async () => {} }, dirs: {}, log: quietLog });
+  engine.generateOne = async () => {};
+  engine.uploadOne = async () => {};
+  await engine.startCycle();
+  assert.strictEqual(store.getSetting('cycle_phase'), 'generating', 'empty library -> generation first');
+  assert.ok(engine.genEnabled() && !engine.uploadEnabled());
+  for (let i = 0; i < 6; i++) { const id = store.createPost(dayKey(), Date.now() + (i + 1) * 3600e3); store.updatePost(id, { status: 'ready', caption: `c${i}`, image_path: __filename }); }
+  await engine.cycleStep();
+  assert.strictEqual(store.getSetting('cycle_phase'), 'scheduling');
+  assert.ok(engine.uploadEnabled() && !engine.genEnabled(), 'switched automatically, no manual tab switching');
+  engine.markCapacityFull('TikTok scheduling limit');
+  await engine.cycleStep();
+  assert.strictEqual(store.getSetting('cycle_phase'), 'generating', 'TikTok full -> back to image generation');
+  assert.ok(engine.pauseCycle().ok);
+  assert.ok(!engine.genEnabled() && !engine.uploadEnabled(), 'pause stops both');
+  await engine.resumeCycle();
+  assert.strictEqual(engine.cycleState(), 'running');
+  engine.stopCycle();
+  assert.strictEqual(engine.cycleState(), 'off');
+  assert.strictEqual(engine.timer, null);
+  await new Promise((r) => setTimeout(r, 700));
+  store.close();
+});

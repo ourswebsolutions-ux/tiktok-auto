@@ -142,7 +142,16 @@ if (!app.requestSingleInstanceLock()) {
       engine.setDailyQuantity(q); return { ok: true, value: q };
     });
     ipcMain.handle('sound:set', (_e, v) => { engine.setSoundStyle(v); return { ok: true, value: engine.soundStyle() }; });
-    ipcMain.handle('ai:set', (_e, p) => { engine.setAiProvider(p); return { ok: true, value: engine.aiProvider() }; });
+    ipcMain.handle('post:remove', (_e, id) => engine.removePost(Number(id)));
+    ipcMain.handle('gemini:remove', () => engine.removeGeminiPosts());
+    ipcMain.handle('account:detect', () => engine.detectAccount());
+    ipcMain.handle('account:reset', (_e, name) => engine.resetForNewAccount(name));
+    ipcMain.handle('times:recommend', () => engine.recommendPostingTimes());
+    ipcMain.handle('times:apply', (_e, times, source) => engine.applyPostingTimes(times, source));
+    ipcMain.handle('cycle:start', () => engine.startCycle());
+    ipcMain.handle('cycle:pause', () => engine.pauseCycle());
+    ipcMain.handle('cycle:resume', () => engine.resumeCycle());
+    ipcMain.handle('cycle:stop', () => engine.stopCycle());
     ipcMain.handle('mode:set', (_e, mode) => { engine.setSchedulingMode(mode); return { ok: true, value: engine.schedulingMode() }; });
     ipcMain.handle('genmode:set', (_e, mode, tabs) => engine.setGenMode(mode, tabs));
     ipcMain.handle('generate:set', (_e, on) => engine.setGenerate(!!on));

@@ -44,9 +44,8 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_day ON posts(day);
 CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
 -- Hard guarantee against publishing (or scheduling on TikTok) the same caption twice.
+-- (created after the migrations below, per TikTok account)
 DROP INDEX IF EXISTS uniq_posted_caption;
-CREATE UNIQUE INDEX IF NOT EXISTS uniq_posted_caption_v2 ON posts(caption_key)
-  WHERE status IN ('posting', 'unverified', 'published', 'tiktok_scheduled');
 CREATE TABLE IF NOT EXISTS cache (
   key TEXT PRIMARY KEY,
   value TEXT,
@@ -63,9 +62,10 @@ const ACTIVE_STATUSES = ['scheduled', 'generating', 'ready', 'uploading', 'posti
 const PENDING_STATUSES = ['scheduled', 'generating', 'ready', 'uploading', 'posting', 'unverified'];
 const IN_PROGRESS_STATUSES = ['generating', 'uploading', 'posting'];
 const SLOT = 'COALESCE(slot_at, scheduled_at)';
+const ACCOUNT = "COALESCE(tiktok_account, 'default')";
 
 const POST_FIELDS = new Set([
-  'day', 'scheduled_at', 'slot_at', 'next_try_at', 'gen_attempts', 'status', 'step', 'attempts', 'verify_checks', 'prompt_id', 'prompt_text', 'idea',
+  'day', 'scheduled_at', 'slot_at', 'next_try_at', 'gen_attempts', 'ai_provider', 'tiktok_account', 'status', 'step', 'attempts', 'verify_checks', 'prompt_id', 'prompt_text', 'idea',
   'image_prompt', 'caption', 'hashtags', 'music_keywords', 'title', 'topic_keywords', 'image_path', 'image_hash',
   'sound_title', 'sound_evidence', 'caption_key', 'error', 'published_at',
 ]);
@@ -100,6 +100,13 @@ class Store {
     // Migration: independent retry bookkeeping for the image worker and the upload worker.
     if (!cols.includes('next_try_at')) this.db.exec('ALTER TABLE posts ADD COLUMN next_try_at INTEGER NOT NULL DEFAULT 0');
     if (!cols.includes('gen_attempts')) this.db.exec('ALTER TABLE posts ADD COLUMN gen_attempts INTEGER NOT NULL DEFAULT 0');
+    // Migration: which AI made the image (chatgpt / gemini) and which TikTok account a post was published to.
+    if (!cols.includes('ai_provider')) this.db.exec('ALTER TABLE posts ADD COLUMN ai_provider TEXT');
+    if (!cols.includes('tiktok_account')) this.db.exec('ALTER TABLE posts ADD COLUMN tiktok_account TEXT');
+    // A caption can be posted once PER TikTok account (a reset for a new account may post the same content again).
+    this.db.exec(`DROP INDEX IF EXISTS uniq_posted_caption_v2;
+      CREATE UNIQUE INDEX IF NOT EXISTS uniq_posted_caption_v3 ON posts(caption_key, COALESCE(tiktok_account, 'default'))
+      WHERE status IN ('posting', 'unverified', 'published', 'tiktok_scheduled');`);
   }
 
   close() { try { this.db.close(); } catch (_) { /* ignore */ } }
@@ -215,8 +222,43 @@ class Store {
   }
 
   // Posts currently waiting on TikTok's scheduler (counts toward TikTok's limit of scheduled posts).
-  countFutureTikTokScheduled(now) {
-    return Number(this.db.prepare('SELECT COUNT(*) AS c FROM posts WHERE status IN (\'tiktok_scheduled\', \'posting\') AND published_at > ?').get(now).c);
+  countFutureTikTokScheduled(now, account = 'default') {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS c FROM posts WHERE status IN ('tiktok_scheduled', 'posting') AND published_at > ? AND ${ACCOUNT} = ?`).get(now, account).c);
+  }
+
+  // ---------- post management ----------
+  // Removed posts never come back into any queue (their image file is deleted by the engine).
+  markRemoved(id, reason) {
+    this.db.prepare('UPDATE posts SET status = \'removed\', caption_key = NULL, image_hash = NULL, next_try_at = 0, error = ?, updated_at = ? WHERE id = ?')
+      .run(reason || 'Removed by you', Date.now(), id);
+  }
+
+  // Posts made by an AI that are not on TikTok (pending, failed, ...): candidates for clean-up.
+  removablePostsByProvider(provider) {
+    return this.db.prepare(
+      'SELECT * FROM posts WHERE ai_provider = ? AND status NOT IN (\'published\', \'tiktok_scheduled\', \'posting\', \'removed\', \'generating\', \'uploading\')',
+    ).all(provider).map(plain);
+  }
+
+  countImageUsers(imagePath) {
+    return Number(this.db.prepare('SELECT COUNT(*) AS c FROM posts WHERE image_path = ? AND status != \'removed\'').get(imagePath).c);
+  }
+
+  // Posts of an account that are already on TikTok (used to start again for a new account).
+  postsOnTikTok(account) {
+    return this.db.prepare(`SELECT * FROM posts WHERE status IN ('published', 'tiktok_scheduled', 'posting', 'unverified') AND ${ACCOUNT} = ? ORDER BY ${SLOT} ASC`).all(account).map(plain);
+  }
+
+  // Inserts a copy of a post's content as a new pending post (for another TikTok account).
+  clonePostContent(p, { day, slot, account }) {
+    const now = Date.now();
+    const r = this.db.prepare(`INSERT INTO posts(day, scheduled_at, slot_at, status, created_at, updated_at, prompt_id, prompt_text, idea, image_prompt,
+      caption, hashtags, music_keywords, title, topic_keywords, image_path, image_hash, caption_key, ai_provider, tiktok_account, step)
+      VALUES(?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Ready for the new TikTok account')`).run(
+      day, slot, slot, now, now, p.prompt_id, p.prompt_text, p.idea, p.image_prompt, p.caption, p.hashtags, p.music_keywords,
+      p.title, p.topic_keywords, p.image_path, null, p.caption_key, p.ai_provider, account,
+    );
+    return Number(r.lastInsertRowid);
   }
 
   // Every post that has a generated image (waiting, being uploaded, scheduled or published).
@@ -281,18 +323,19 @@ class Store {
     return this.db.prepare(
       'SELECT id, day, scheduled_at, slot_at, published_at, status, step, title, caption, hashtags, sound_title, sound_evidence, error, attempts, gen_attempts, next_try_at, image_path FROM posts '
       // Published posts and posts already scheduled on TikTok leave the list (they are only counted in the stats).
-      + 'WHERE status NOT IN (\'published\', \'tiktok_scheduled\') '
+      + 'WHERE status NOT IN (\'published\', \'tiktok_scheduled\', \'removed\') '
       // Latest activity first; empty future slots (not generated yet) at the end.
       + 'ORDER BY CASE WHEN status = \'scheduled\' AND caption IS NULL THEN 1 ELSE 0 END, updated_at DESC LIMIT ?',
     ).all(limit).map(plain);
   }
 
-  stats(today) {
-    const total = this.db.prepare('SELECT COUNT(*) AS c FROM posts WHERE status = \'published\'').get().c;
-    const todayCount = this.db.prepare('SELECT COUNT(*) AS c FROM posts WHERE status = \'published\' AND day = ?').get(today).c;
+  // Publishing statistics of one TikTok account (posts from before a reset belong to the previous account).
+  stats(today, account = 'default') {
+    const total = this.db.prepare(`SELECT COUNT(*) AS c FROM posts WHERE status = 'published' AND ${ACCOUNT} = ?`).get(account).c;
+    const todayCount = this.db.prepare(`SELECT COUNT(*) AS c FROM posts WHERE status = 'published' AND day = ? AND ${ACCOUNT} = ?`).get(today, account).c;
     const pending = this.db.prepare(`SELECT COUNT(*) AS c FROM posts WHERE status IN (${placeholders(PENDING_STATUSES)})`)
       .get(...PENDING_STATUSES).c;
-    const onTikTok = this.db.prepare('SELECT COUNT(*) AS c FROM posts WHERE status = \'tiktok_scheduled\'').get().c;
+    const onTikTok = this.db.prepare(`SELECT COUNT(*) AS c FROM posts WHERE status = 'tiktok_scheduled' AND ${ACCOUNT} = ?`).get(account).c;
     return { totalPublished: Number(total), todayPublished: Number(todayCount), pending: Number(pending), tiktokScheduled: Number(onTikTok) };
   }
 

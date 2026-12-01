@@ -15,16 +15,15 @@ const { ACTIVE_STATUSES } = require('./db');
 const { dayKey, planDay, MIN_GAP_MS } = require('./scheduler');
 const { ChromeUnavailableError, INSTRUCTIONS } = require('./automation/chrome');
 const chatgpt = require('./automation/chatgpt');
-const gemini = require('./automation/gemini');
 const tiktok = require('./automation/tiktok');
+const { imageSize, imageType } = require('./automation/chatgpt');
 const {
-  NeedsHumanError, RateLimitError, AbortedError, UiError, jaccard, sha256, captionKey, detectChallenge, screenshot,
+  NeedsHumanError, RateLimitError, AbortedError, UiError, ScheduleLimitError, jaccard, sha256, captionKey, detectChallenge, screenshot,
 } = require('./automation/util');
 
 // Image + caption generators the user can choose from (same flow, different website).
 const AI_PROVIDERS = {
   chatgpt: { name: 'ChatGPT', generatePost: chatgpt.generatePost, check: chatgpt.checkChatGPT },
-  gemini: { name: 'Gemini', generatePost: gemini.generatePost, check: gemini.checkGemini },
 };
 
 const TICK_MS = 15000;
@@ -145,6 +144,7 @@ class Engine extends EventEmitter {
 
   // ---------- lifecycle ----------
   init() {
+    this.backfillProviders();
     this.store.markOldScheduledMissed(dayKey());
     // Work interrupted by a crash/reboot continues from the last completed step.
     for (const p of this.store.postsWithStatus(['generating'])) {
@@ -235,17 +235,10 @@ class Engine extends EventEmitter {
     this.emit('change');
   }
 
-  // Which website creates the image and caption: 'chatgpt' (default) or 'gemini'.
-  aiProvider() { return this.store.getSetting('ai_provider', 'chatgpt') === 'gemini' ? 'gemini' : 'chatgpt'; }
+  // Images and captions are made with ChatGPT only (Gemini was removed).
+  aiProvider() { return 'chatgpt'; }
 
-  ai() { return AI_PROVIDERS[this.aiProvider()]; }
-
-  setAiProvider(p) {
-    this.store.setSetting('ai_provider', p === 'gemini' ? 'gemini' : 'chatgpt');
-    this.log.info(`Image + caption generator: ${this.ai().name}`);
-    this.emit('change');
-    if (this.running) setTimeout(() => this.tick(), 200);
-  }
+  ai() { return AI_PROVIDERS.chatgpt; }
 
   // Sound on each post: 'urdu' = spoken Urdu motivational lines (default), 'music' = mood-matching music.
   soundStyle() { return this.store.getSetting('sound_style', 'urdu') === 'music' ? 'music' : 'urdu'; }
@@ -332,7 +325,7 @@ class Engine extends EventEmitter {
       const day = dayKey(date);
       const posts = this.store.postsForDay(day);
       const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
-      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now });
+      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimes() });
       for (const id of plan.remove) this.store.deletePost(id);
       for (const t of plan.add) this.store.createPost(day, t);
       if (plan.add.length || plan.remove.length) {
@@ -355,6 +348,7 @@ class Engine extends EventEmitter {
       if (oldFailed) this.recoverPost(oldFailed, 'Earlier post was never confirmed on TikTok');
       // Posts scheduled on TikTok are published by TikTok at their time.
       if (this.store.promoteDueTikTokScheduled(now)) this.emit('change');
+      this.cycleStep();
       if (!(await this.ensureChrome())) return;
       if (this.status.phase !== 'running' && !this.anyAttention()) this.setStatus({ phase: 'running', step: '' });
     } catch (e) {
@@ -494,7 +488,7 @@ class Engine extends EventEmitter {
         idea: c.idea, title: c.title, caption: c.caption, hashtags: JSON.stringify(c.hashtags), image_prompt: c.prompt_sent,
         music_keywords: JSON.stringify(c.music_keywords), topic_keywords: JSON.stringify(c.topic_keywords), caption_key: captionKey(c.title, c.caption),
         image_path: c.image.file, image_hash: sha256(c.image.buffer),
-        status: 'ready', next_try_at: 0, error: null, step: 'Image generated - waiting for upload',
+        status: 'ready', next_try_at: 0, error: null, step: 'Image generated - waiting for upload', ai_provider: 'chatgpt',
       });
       log.info(`Image generated and saved: ${c.image.file}`);
       this.exportPost(id);
@@ -513,7 +507,12 @@ class Engine extends EventEmitter {
     return this.runWorker('upload', () => {
       const now = Date.now();
       const tiktokMode = this.schedulingMode() === 'tiktok';
-      // No upload limit of our own: if TikTok refuses a post (e.g. its own limit), the post is simply retried.
+      // TikTok said its schedule is full: no uploads until TikTok has room again (a scheduled post went live) or the
+      // hourly re-check - never a retry loop.
+      if (tiktokMode && !this.capacityAvailable(now)) {
+        this.setWorker('upload', { state: 'waiting', postId: null, text: `TikTok's schedule is full - continues when TikTok has room again (re-check ${new Date(this.capacity().recheckAt).toTimeString().slice(0, 5)})` });
+        return null;
+      }
       // TikTok-based: within TikTok's scheduling window (10 days); software-based: when the posting time has come.
       const maxSlot = tiktokMode ? now + TIKTOK_DAYS_AHEAD * 86400e3 - 3600e3 : now;
       const post = this.store.nextToUpload(now, { maxSlot });
@@ -578,7 +577,7 @@ class Engine extends EventEmitter {
         beforePost: async (sound) => {
           // Persisted BEFORE clicking Post/Schedule. The unique index on caption_key throws if this caption was
           // already posted, so a post can never be submitted twice.
-          this.store.updatePost(id, { status: 'posting', published_at: scheduleAt || Date.now(), sound_title: sound ? sound.title : null, sound_evidence: sound ? sound.evidence : 'No sound added (none relevant with verifiable popularity could be attached)' });
+          this.store.updatePost(id, { status: 'posting', tiktok_account: this.currentAccount(), published_at: scheduleAt || Date.now(), sound_title: sound ? sound.title : null, sound_evidence: sound ? sound.evidence : 'No sound added (none relevant with verifiable popularity could be attached)' });
         },
       });
       if (res.published && scheduleAt) {
@@ -588,6 +587,10 @@ class Engine extends EventEmitter {
         this.store.updatePost(id, { status: 'published', step: res.signal, error: null });
         log.info(`PUBLISHED (${res.signal})`);
         this.notify('Post published on TikTok', p.title || p.caption);
+      } else if (res.limitReached) {
+        // TikTok's own limit: not posted, keep the post ready and stop scheduling for now.
+        this.store.updatePost(id, { status: 'ready', attempts: Math.max(0, p.attempts), next_try_at: 0, error: null, step: 'Waiting: TikTok schedule is full' });
+        this.markCapacityFull(res.message);
       } else {
         // TikTok did not confirm (or reported a problem) after the click: upload it again right away.
         log.warn(res.message);
@@ -652,6 +655,11 @@ class Engine extends EventEmitter {
     const target = (e.message.match(/waiting for (locator\([^\n]{0,140}|getBy[^\n]{0,140})/) || [])[1];
     const where = post.step ? `${post.step}: ` : '';
     const msg = `${where}${e.message.split('\n')[0]}${target ? ` (waiting for ${target})` : ''}${shot ? ` [screenshot: ${shot}]` : ''}`;
+    if (e instanceof ScheduleLimitError) {
+      this.store.updatePost(id, { status: 'ready', ...undoAttempt, next_try_at: 0, error: null, step: 'Waiting: TikTok schedule is full' });
+      this.markCapacityFull(e.message);
+      return false;
+    }
     if (e instanceof RateLimitError) {
       // The AI's image limit applies to every post: the image worker pauses until it resets (uploads continue).
       this.store.setSetting(`${this.aiProvider()}_pause_until`, String(now + e.retryAfterMs));
@@ -694,7 +702,7 @@ class Engine extends EventEmitter {
     const day = dayKey(base);
     const posts = this.store.postsForDay(day);
     const active = posts.filter((p) => ACTIVE_STATUSES.includes(p.status));
-    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now });
+    const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: posts.length, now, fixedTimes: this.postingTimes() });
     for (const t of plan.add) this.store.createPost(day, t);
     if (plan.add.length) this.log.info(`Queue: planned ${plan.add.length} posts for ${day} (continuous generation).`);
     return plan.add.length > 0;
@@ -737,6 +745,244 @@ class Engine extends EventEmitter {
     return null;
   }
 
+  // ================= post management =================
+  backfillProviders() {
+    for (const p of this.store.postsWithStatus(['scheduled', 'ready', 'failed', 'uploading', 'posting', 'published', 'tiktok_scheduled', 'missed', 'cancelled'])) {
+      if (p.ai_provider || !p.image_path) continue;
+      let provider = this.store.getSetting('ai_provider', 'chatgpt') === 'gemini' ? 'gemini' : 'chatgpt';
+      try {
+        const buf = fs.readFileSync(p.image_path);
+        const size = imageSize(buf);
+        provider = imageType(buf) === 'jpg' && size && size.w === 768 && size.h === 1376 ? 'gemini' : 'chatgpt';
+      } catch (_) { /* file gone: keep the setting-based guess */ }
+      this.store.updatePost(p.id, { ai_provider: provider });
+    }
+  }
+
+  // Deletes a post's image + its Export copies, unless another post still uses the same image.
+  deleteFiles(post) {
+    try {
+      if (post.image_path && this.store.countImageUsers(post.image_path) === 0) fs.rmSync(post.image_path, { force: true });
+      if (this.dirs.export && fs.existsSync(this.dirs.export)) {
+        for (const f of fs.readdirSync(this.dirs.export)) if (f.includes(`_post-${post.id}.`)) fs.rmSync(path.join(this.dirs.export, f), { force: true });
+      }
+    } catch (e) { this.log.warn(`[post ${post.id}] Could not delete files: ${e.message}`); }
+  }
+
+  // Remove one unwanted post from the pending list: it is never scheduled or uploaded afterwards.
+  removePost(id) {
+    const p = this.store.getPost(id);
+    if (!p) return { ok: false, message: 'Post not found' };
+    if (['generating', 'uploading', 'posting'].includes(p.status)) return { ok: false, message: 'This post is being worked on right now - try again in a moment.' };
+    if (['published', 'tiktok_scheduled'].includes(p.status)) return { ok: false, message: 'This post is already on TikTok.' };
+    this.store.markRemoved(id, 'Removed by you');
+    this.deleteFiles(p);
+    this.log.info(`[post ${id}] Removed by you.`);
+    this.emit('change');
+    return { ok: true };
+  }
+
+  // Bulk clean-up of Gemini-made posts that are not on TikTok (ChatGPT posts are never touched).
+  removeGeminiPosts() {
+    const list = this.store.removablePostsByProvider('gemini');
+    for (const p of list) this.store.markRemoved(p.id, 'Gemini post removed');
+    for (const p of list) this.deleteFiles(p);
+    this.log.info(`Removed ${list.length} Gemini-generated post(s).`);
+    this.emit('change');
+    return { ok: true, removed: list.length };
+  }
+
+  // ================= TikTok account =================
+  currentAccount() { return this.store.getSetting('tiktok_account', 'default'); }
+
+  async detectAccount() {
+    if (!(await this.ensureChrome())) return { ok: false, message: this.status.message };
+    let page;
+    try {
+      page = await this.chrome.newPage();
+      const name = await tiktok.detectAccount(page);
+      if (name) this.store.setSetting('tiktok_account_detected', name);
+      return { ok: true, detected: name, current: this.currentAccount() };
+    } catch (e) {
+      return { ok: false, message: e.message.split('\n')[0] };
+    } finally {
+      await this.chrome.closePage(page);
+    }
+  }
+
+  // Start the publishing workflow again for a new TikTok account. The previous account's history stays stored
+  // (and is no longer counted); everything that was posted for it becomes pending again for the new account.
+  // Generated images and the content library are kept.
+  resetForNewAccount(newAccount) {
+    if (this.workers.upload.busy) return { ok: false, message: 'An upload is running - wait a moment and try again.' };
+    const oldAccount = this.currentAccount();
+    const name = String(newAccount || '').trim() || `account-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
+    if (name === oldAccount) return { ok: false, message: `Chrome is still logged in to @${name}. Log in to the new TikTok account first.` };
+    const posted = this.store.postsOnTikTok(oldAccount);
+    // Re-plan from now: drop future empty slots, then give every pending post (old pending + re-used content) a new
+    // time, in the original order, with the daily quantity per day.
+    for (const p of this.store.postsWithStatus(['scheduled'])) if (!p.caption) this.store.deletePost(p.id);
+    const pending = this.store.postsWithStatus(['ready']);
+    const slots = this.allocateSlots(posted.length + pending.length);
+    let k = 0;
+    for (const p of pending) { const t = slots[k++]; this.store.updatePost(p.id, { day: dayKey(new Date(t)), slot_at: t, scheduled_at: t, next_try_at: 0, error: null, attempts: 0 }); }
+    for (const p of posted) { const t = slots[k++]; this.store.clonePostContent(p, { day: dayKey(new Date(t)), slot: t, account: name }); }
+    this.store.setSetting('tiktok_account', name);
+    this.store.setSetting('capacity_full_at', '0');
+    this.log.info(`Reset for new TikTok account @${name}: ${posted.length} post(s) of @${oldAccount} queued again, ${pending.length} pending post(s) re-planned. Images kept.`);
+    this.emit('change');
+    return { ok: true, account: name, requeued: posted.length, pending: pending.length };
+  }
+
+  // Next free posting times from now: daily quantity per day, using the confirmed posting times if set.
+  allocateSlots(count) {
+    const out = [];
+    const now = Date.now();
+    for (let i = 0; out.length < count && i < 400; i++) {
+      const date = new Date(now); date.setHours(12, 0, 0, 0); date.setDate(date.getDate() + i);
+      const day = dayKey(date);
+      const active = this.store.postsForDay(day).filter((p) => ACTIVE_STATUSES.includes(p.status) && p.status !== 'ready');
+      const plan = planDay({ day, target: this.dailyQuantity(), existingActive: active, totalAttempts: 0, now, fixedTimes: this.postingTimes() });
+      out.push(...plan.add.slice(0, count - out.length));
+    }
+    return out;
+  }
+
+  // ================= posting times (PKT) =================
+  postingTimes() {
+    try { return JSON.parse(this.store.getSetting('posting_times', '[]')); } catch (_) { return []; }
+  }
+
+  // Looks at TikTok's real follower activity first; if TikTok has no such data for this account, uses clearly
+  // labelled general recommendations for a Pakistan audience. Nothing is applied until the user confirms.
+  async recommendPostingTimes() {
+    const qty = this.dailyQuantity();
+    let activity = null;
+    let note = '';
+    if (await this.ensureChrome()) {
+      let page;
+      try {
+        page = await this.chrome.newPage();
+        activity = await tiktok.readFollowerActivity(page);
+      } catch (e) {
+        note = `TikTok analytics could not be read (${e.message.split('\n')[0]})`;
+      } finally {
+        await this.chrome.closePage(page);
+      }
+    } else note = 'Chrome is not connected';
+    const times = pickPostingTimes(activity ? activity.hours : null, qty);
+    return activity
+      ? { ok: true, times, source: 'analytics', label: `From your account's follower activity (${activity.source}); hours as TikTok shows them`, hours: activity.hours }
+      : { ok: true, times, source: 'fallback', label: `TikTok has no follower-activity data for this account${note ? ` - ${note}` : ''}. General recommendation for a Pakistan audience (PKT, UTC+5): evening and lunch peaks.` };
+  }
+
+  applyPostingTimes(times, source) {
+    const clean = [...new Set((times || []).filter((t) => /^\d{2}:\d{2}$/.test(t)))].sort();
+    this.store.setSetting('posting_times', JSON.stringify(clean));
+    this.store.setSetting('posting_times_source', source || 'manual');
+    // Future empty slots are planned again with the new times.
+    for (const p of this.store.postsWithStatus(['scheduled'])) if (!p.caption && (p.slot_at || p.scheduled_at) > Date.now()) this.store.deletePost(p.id);
+    this.ensureSchedule();
+    this.log.info(`Posting times (PKT) set: ${clean.join(', ') || 'automatic spread'}`);
+    this.emit('change');
+    return { ok: true, times: clean };
+  }
+
+  // ================= TikTok scheduling capacity =================
+  capacity() {
+    const fullAt = Number(this.store.getSetting('capacity_full_at', '0')) || 0;
+    return {
+      full: !!fullAt,
+      fullAt: fullAt || null,
+      recheckAt: fullAt ? fullAt + 60 * 60 * 1000 : null,
+      message: this.store.getSetting('capacity_message', ''),
+      scheduled: this.store.countFutureTikTokScheduled(Date.now(), this.currentAccount()),
+    };
+  }
+
+  markCapacityFull(message) {
+    const first = !Number(this.store.getSetting('capacity_full_at', '0'));
+    this.store.setSetting('capacity_full_at', String(Date.now()));
+    this.store.setSetting('capacity_full_count', String(this.store.countFutureTikTokScheduled(Date.now(), this.currentAccount())));
+    this.store.setSetting('capacity_message', message || "TikTok's schedule is full");
+    this.log.warn(`TikTok scheduling limit reached: ${message}. Scheduling paused, progress saved.`);
+    if (first) this.notify('TikTok schedule is full', 'Scheduling stopped automatically - it continues when TikTok has room again.');
+    this.emit('change');
+  }
+
+  // Room again when a scheduled post went live (fewer scheduled than when it was full) or after the hourly re-check.
+  capacityAvailable(now = Date.now()) {
+    const c = this.capacity();
+    if (!c.full) return true;
+    const countAtFull = Number(this.store.getSetting('capacity_full_count', '0')) || 0;
+    if (c.scheduled < countAtFull || now >= c.recheckAt) {
+      this.store.setSetting('capacity_full_at', '0');
+      this.log.info('TikTok scheduling capacity: checking again.');
+      return true;
+    }
+    return false;
+  }
+
+  // ================= automation cycle: scheduling <-> image generation =================
+  cycleState() { return this.store.getSetting('cycle_state', 'off'); }
+
+  async startCycle() {
+    if (!this.store.listPrompts().length) return { ok: false, message: 'Add at least one prompt first.' };
+    if (this.dailyQuantity() < 1) return { ok: false, message: 'Set the number of posts per day first.' };
+    this.store.setSetting('scheduling_mode', 'tiktok');
+    this.store.setSetting('cycle_state', 'running');
+    this.log.info('Automation cycle started (TikTok scheduling <-> ChatGPT image generation).');
+    return this.cycleStep(true);
+  }
+
+  pauseCycle() {
+    if (this.cycleState() !== 'running') return { ok: false };
+    this.store.setSetting('cycle_state', 'paused');
+    this.setGenerate(false);
+    this.setUpload(false);
+    this.log.info('Automation cycle paused.');
+    this.emit('change');
+    return { ok: true };
+  }
+
+  resumeCycle() {
+    if (this.cycleState() !== 'paused') return { ok: false };
+    this.store.setSetting('cycle_state', 'running');
+    this.log.info('Automation cycle resumed.');
+    return this.cycleStep(true);
+  }
+
+  stopCycle() {
+    this.store.setSetting('cycle_state', 'off');
+    this.store.setSetting('cycle_phase', '');
+    this.stop();
+    this.log.info('Automation cycle stopped.');
+    this.emit('change');
+    return { ok: true };
+  }
+
+  // Phase A (scheduling) while TikTok has room and posts are ready; Phase B (generation) when TikTok's schedule is
+  // full or nothing is ready to schedule; Phase C: back to scheduling as soon as TikTok has room again.
+  async cycleStep(force = false) {
+    if (this.cycleState() !== 'running') return { ok: true };
+    const prev = this.store.getSetting('cycle_phase', '');
+    const phase = decidePhase({
+      capacityAvailable: this.capacityAvailable(), readyCount: this.store.countByStatus().ready || 0, prev, target: Math.max(5, this.dailyQuantity() * 2),
+    });
+    if (phase === prev && !force) return { ok: true, phase };
+    this.store.setSetting('cycle_phase', phase);
+    this.log.info(phase === 'scheduling' ? 'Cycle: scheduling ready posts on TikTok.' : 'Cycle: generating new images in ChatGPT.');
+    // Switch the new phase on first, then the old one off (automation never stops in between).
+    if (phase === 'scheduling') {
+      const r = await this.setUpload(true);
+      await this.setGenerate(false);
+      return r;
+    }
+    const r = await this.setGenerate(true);
+    await this.setUpload(false);
+    return r;
+  }
+
   // One line for all image tabs (the dashboard also lists every tab).
   genSummary() {
     const ws = this.genKeys().map((k) => this.workers[k]);
@@ -763,20 +1009,53 @@ class Engine extends EventEmitter {
       overview: {
         imagesGenerated: this.store.countImagesGenerated(),
         pendingUpload: counts.ready || 0,
-        scheduledOnTikTok: this.store.countFutureTikTokScheduled(Date.now()),
-        published: this.store.stats(today).totalPublished,
-        publishedToday: this.store.stats(today).todayPublished,
+        scheduledOnTikTok: this.store.countFutureTikTokScheduled(Date.now(), this.currentAccount()),
+        published: this.store.stats(today, this.currentAccount()).totalPublished,
+        publishedToday: this.store.stats(today, this.currentAccount()).todayPublished,
       },
       exportDir: this.dirs.export || null,
       dailyQuantity: this.dailyQuantity(),
       schedulingMode: this.schedulingMode(),
       aiProvider: this.aiProvider(),
       soundStyle: this.soundStyle(),
-      stats: this.store.stats(today),
+      stats: this.store.stats(today, this.currentAccount()),
+      account: { name: this.currentAccount(), detected: this.store.getSetting('tiktok_account_detected', null) },
+      geminiRemovable: this.store.removablePostsByProvider('gemini').length,
+      postingTimes: { times: this.postingTimes(), source: this.store.getSetting('posting_times_source', '') },
+      capacity: this.capacity(),
+      cycle: { state: this.cycleState(), phase: this.store.getSetting('cycle_phase', '') },
       prompts: this.store.listPrompts(),
       history: this.store.history(150).map((h) => ({ ...h, hashtags: h.hashtags ? JSON.parse(h.hashtags) : [] })),
     };
   }
 }
 
-module.exports = { Engine, retryDelayMs };
+// Picks the daily posting times (PKT "HH:MM"). With TikTok's follower activity (24 hourly values) the most active
+// hours are used (at least 2 hours apart); without data, sensible windows for a Pakistan audience.
+const PK_FALLBACK = ['20:00', '13:00', '22:00', '18:00', '09:00', '15:00', '23:00', '11:00', '17:00', '21:00', '12:00', '19:00', '08:00', '16:00', '14:00', '10:00', '00:00', '07:00', '01:00', '06:00'];
+function pickPostingTimes(hours, qty) {
+  const n = Math.max(1, Math.min(20, qty || 1));
+  if (Array.isArray(hours) && hours.length === 24 && hours.some((v) => v > 0)) {
+    const order = hours.map((v, h) => [h, v]).sort((a, b) => b[1] - a[1]).map(([h]) => h);
+    const chosen = [];
+    for (const gap of [2, 1, 0]) {
+      for (const h of order) {
+        if (chosen.length >= n) break;
+        if (chosen.includes(h)) continue;
+        if (chosen.every((c) => Math.min(Math.abs(c - h), 24 - Math.abs(c - h)) >= gap)) chosen.push(h);
+      }
+    }
+    return chosen.slice(0, n).sort((a, b) => a - b).map((h) => `${String(h).padStart(2, '0')}:00`);
+  }
+  return PK_FALLBACK.slice(0, n).sort();
+}
+
+// Scheduling while TikTok has room and posts are ready. Generating when TikTok is full or nothing is ready - and when
+// generating because the library ran empty, keep generating until a small reserve (target) is ready.
+function decidePhase({ capacityAvailable, readyCount, prev, target = 5 }) {
+  if (!capacityAvailable || readyCount === 0) return 'generating';
+  if (prev === 'generating' && readyCount < target) return 'generating';
+  return 'scheduling';
+}
+
+module.exports = { Engine, retryDelayMs, pickPostingTimes, decidePhase };

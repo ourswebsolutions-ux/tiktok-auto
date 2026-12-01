@@ -411,7 +411,7 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
   throw new UiError(`${d.name} kept returning invalid or repeated post details`);
 }
 
-// The ChatGPT implementation of the shared post flow (Gemini provides its own driver in gemini.js).
+// The ChatGPT implementation of the post flow.
 const CHATGPT_DRIVER = { name: 'ChatGPT', openChat, sendAndCaptureImage, ask };
 const generatePost = (page, opts) => generatePostWith(CHATGPT_DRIVER, page, opts);
 

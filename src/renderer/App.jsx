@@ -40,9 +40,9 @@ function statusLine(state) {
 }
 
 // Large on/off switch used for the two automation switches.
-function Switch({ label, on, onChange }) {
+function Switch({ label, on, onChange, disabled }) {
   return (
-    <button type="button" role="switch" aria-checked={on} className={`switch ${on ? 'on' : ''}`} onClick={() => onChange(!on)}>
+    <button type="button" role="switch" aria-checked={on} disabled={disabled} title={disabled ? 'Controlled by the automation cycle' : ''} className={`switch ${on ? 'on' : ''}`} onClick={() => onChange(!on)}>
       <span className="track"><span className="knob" /></span>
       <span className="switch-label">{label}<small>{on ? 'ON' : 'OFF'}</small></span>
     </button>
@@ -135,6 +135,104 @@ function WarmupCard({ w, onNotice, refresh }) {
           <summary>Error log ({w.errors.length})</summary>
           <ul>{w.errors.map((e, i) => <li key={i}><span className="muted">{new Date(e.at).toLocaleTimeString()}</span> {e.message}</li>)}</ul>
         </details>
+      )}
+    </section>
+  );
+}
+
+// Automation cycle: schedule on TikTok until TikTok's schedule is full, then generate new images, then schedule again.
+function CycleBar({ state, onNotice, refresh }) {
+  const c = state.cycle || { state: 'off', phase: '' };
+  const cap = state.capacity || {};
+  const run = async (p) => { const r = await p; if (r && r.ok === false && r.message) onNotice({ tone: 'warn', title: r.message, text: r.instructions }); refresh(); };
+  const phaseText = c.state === 'off' ? 'Off - use Start for the automatic cycle, or the switches below for manual control'
+    : c.state === 'paused' ? 'Paused'
+      : c.phase === 'scheduling' ? 'Phase A: scheduling ready posts on TikTok' : 'Phase B: generating new images in ChatGPT';
+  return (
+    <div className="cycle">
+      <div className="cycle-info">
+        <strong>Automation cycle</strong>
+        <span className={`pill ${c.state === 'running' ? 'ok' : c.state === 'paused' ? 'warn' : 'off'}`}>{c.state === 'running' ? 'Running' : c.state === 'paused' ? 'Paused' : 'Off'}</span>
+        <span className="muted">{phaseText}</span>
+        <span className={cap.full ? 'warn-text' : 'muted'}>
+          TikTok capacity: {cap.full ? `full (${cap.message || 'limit reached'}) - re-check ${cap.recheckAt ? new Date(cap.recheckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}` : `available · ${cap.scheduled || 0} scheduled`}
+        </span>
+      </div>
+      <div className="cycle-actions">
+        {c.state === 'off' && <button className="btn primary" onClick={() => run(window.api.cycleStart())}>Start</button>}
+        {c.state === 'running' && <button className="btn" onClick={() => run(window.api.cyclePause())}>Pause</button>}
+        {c.state === 'paused' && <button className="btn primary" onClick={() => run(window.api.cycleResume())}>Resume</button>}
+        {c.state !== 'off' && <button className="btn stop" onClick={() => run(window.api.cycleStop())}>Stop</button>}
+      </div>
+    </div>
+  );
+}
+
+// TikTok account (reset for a new account), Gemini clean-up and recommended posting times (PKT).
+function AccountCard({ state, onNotice, refresh }) {
+  const [busy, setBusy] = useState('');
+  const [proposal, setProposal] = useState(null);
+  const acct = state.account || { name: 'default' };
+  const times = (state.postingTimes && state.postingTimes.times) || [];
+  const shown = acct.name === 'default' ? 'first account' : `@${acct.name}`;
+
+  const reset = async () => {
+    setBusy('reset');
+    try {
+      const d = await window.api.detectAccount();
+      const detected = d && d.ok ? d.detected : null;
+      if (detected && detected === acct.name) { onNotice({ tone: 'warn', title: `Chrome is still logged in to @${detected}. Log in to the new TikTok account in Chrome first.` }); return; }
+      const who = detected ? `@${detected}` : 'the account now logged in in Chrome (it could not be read automatically)';
+      if (!window.confirm(`Reset for a new TikTok account?\n\nNew account: ${who}\nPrevious account: ${shown}\n\nAll posts already scheduled/published on the previous account are queued again for the new account. The previous account's history is kept, generated images are NOT deleted, settings stay the same.`)) return;
+      const r = await window.api.resetAccount(detected || '');
+      onNotice(r.ok ? { tone: 'ok', title: `Ready for @${r.account}: ${r.requeued} post(s) queued again, ${r.pending} pending post(s) re-planned.` } : { tone: 'warn', title: r.message });
+    } finally { setBusy(''); refresh(); }
+  };
+
+  const removeGemini = async () => {
+    if (!window.confirm(`Remove ${state.geminiRemovable} Gemini-generated post(s)?\n\nOnly posts made by Gemini that are not on TikTok are removed (with their image files). ChatGPT posts are not touched.`)) return;
+    const r = await window.api.removeGeminiPosts();
+    onNotice({ tone: 'ok', title: `${r.removed} Gemini post(s) removed` });
+    refresh();
+  };
+
+  const findTimes = async () => {
+    setBusy('times');
+    try { setProposal(await window.api.recommendTimes()); } finally { setBusy(''); }
+  };
+
+  return (
+    <section className="card account">
+      <h2>TikTok account &amp; posting times</h2>
+      <div className="account-grid">
+        <div>
+          <label>Current TikTok account</label>
+          <p><strong>{shown}</strong>{acct.detected && acct.detected !== acct.name ? <span className="muted"> · last detected in Chrome: @{acct.detected}</span> : null}</p>
+          <button className="btn small" disabled={!!busy} onClick={reset}>{busy === 'reset' ? 'Checking Chrome...' : 'Reset for New TikTok Account'}</button>
+        </div>
+        <div>
+          <label>Gemini-generated posts</label>
+          <p><strong>{state.geminiRemovable || 0}</strong> <span className="muted">not on TikTok (removable)</span></p>
+          <button className="btn small danger" disabled={!state.geminiRemovable} onClick={removeGemini}>Remove Gemini-generated Posts</button>
+        </div>
+        <div>
+          <label>Posting times (Pakistan time, PKT)</label>
+          <p>{times.length ? times.map((t) => <span key={t} className="chip static">{t}</span>) : <span className="muted">Automatic (spread over 24 hours)</span>}</p>
+          <button className="btn small" disabled={!!busy} onClick={findTimes}>{busy === 'times' ? 'Checking TikTok analytics...' : 'Recommended Posting Times'}</button>
+        </div>
+      </div>
+      {proposal && (
+        <div className={`banner ${proposal.source === 'analytics' ? 'ok' : 'info'} proposal`}>
+          <div>
+            <strong>Suggested {proposal.times.length} daily posting times (PKT): {proposal.times.join(', ')}</strong>
+            <p>{proposal.label}</p>
+          </div>
+          <div className="proposal-actions">
+            <button className="btn primary small" onClick={async () => { await window.api.applyTimes(proposal.times, proposal.source); setProposal(null); onNotice({ tone: 'ok', title: `Posting times set: ${proposal.times.join(', ')} (PKT)` }); refresh(); }}>Apply</button>
+            <button className="btn small" onClick={() => setProposal(null)}>Cancel</button>
+            {times.length > 0 && <button className="btn small" onClick={async () => { await window.api.applyTimes([], 'manual'); setProposal(null); refresh(); }}>Use automatic spread</button>}
+          </div>
+        </div>
       )}
     </section>
   );
@@ -297,7 +395,8 @@ export default function App() {
   const sw = state.switches || { generate: false, upload: false };
   const ov = state.overview || { imagesGenerated: 0, pendingUpload: 0, scheduledOnTikTok: 0, published: 0, publishedToday: 0 };
   const gm = state.genMode || { mode: 'single', tabs: 5, active: 1 };
-  const aiName = state.aiProvider === 'gemini' ? 'Gemini' : 'ChatGPT';
+  const cycleOn = !!(state.cycle && state.cycle.state !== 'off');
+  const aiName = 'ChatGPT';
 
   return (
     <div className="app">
@@ -330,6 +429,7 @@ export default function App() {
       )}
 
       <section className="card hero">
+        <CycleBar state={state} onNotice={setNotice} refresh={refresh} />
         <div className="hero-top">
           <div className={`status-big ${st.tone}`}>
             <span className="dot" />
@@ -339,8 +439,8 @@ export default function App() {
             </div>
           </div>
           <div className="hero-actions">
-            <Switch label="Generate images" on={sw.generate} onChange={(v) => toggle('generate', v)} />
-            <Switch label="Auto upload to TikTok" on={sw.upload} onChange={(v) => toggle('upload', v)} />
+            <Switch label="Generate images" on={sw.generate} disabled={cycleOn} onChange={(v) => toggle('generate', v)} />
+            <Switch label="Auto upload to TikTok" on={sw.upload} disabled={cycleOn} onChange={(v) => toggle('upload', v)} />
             <Switch label="TikTok Warmup" on={!!(state.warmup && state.warmup.on)} onChange={async (v) => { setNotice(null); const r = await api.setWarmup(v); if (r && r.ok === false && r.message) setNotice({ tone: 'warn', title: r.message, text: r.instructions }); refresh(); }} />
             <button className="btn ghost" disabled={checking} onClick={check}>{checking ? 'Checking...' : 'Check Chrome'}</button>
           </div>
@@ -367,11 +467,16 @@ export default function App() {
       <section className="stats">
         <div className="card stat"><span className="num">{ov.imagesGenerated}</span><span className="lbl">Images generated</span></div>
         <div className="card stat"><span className="num">{ov.pendingUpload}</span><span className="lbl">Posts pending upload</span></div>
-        <div className="card stat"><span className="num">{ov.scheduledOnTikTok}</span><span className="lbl">Posts scheduled on TikTok</span></div>
+        <div className={`card stat ${state.capacity && state.capacity.full ? 'limit-full' : ''}`}>
+          <span className="num">{ov.scheduledOnTikTok}</span>
+          <span className="lbl">Posts scheduled on TikTok{state.capacity && state.capacity.full ? ' · TikTok schedule full' : ''}</span>
+        </div>
         <div className="card stat"><span className="num">{ov.published}</span><span className="lbl">Posts published{ov.publishedToday ? ` · ${ov.publishedToday} today` : ''}</span></div>
       </section>
 
       {state.warmup && <WarmupCard w={state.warmup} onNotice={setNotice} refresh={refresh} />}
+
+      <AccountCard state={state} onNotice={setNotice} refresh={refresh} />
 
       <section className="card settings">
         <div className="setting">
@@ -385,13 +490,6 @@ export default function App() {
             onChange={(e) => setQty(e.target.value)}
             onBlur={() => saveQty(qty)}
           />
-        </div>
-        <div className="setting" role="radiogroup" aria-label="Image and caption by">
-          <label>Image &amp; caption</label>
-          <div className="segmented">
-            <button type="button" role="radio" aria-checked={state.aiProvider !== 'gemini'} className={state.aiProvider !== 'gemini' ? 'on' : ''} onClick={() => api.setAiProvider('chatgpt').then(refresh)}>ChatGPT</button>
-            <button type="button" role="radio" aria-checked={state.aiProvider === 'gemini'} className={state.aiProvider === 'gemini' ? 'on' : ''} onClick={() => api.setAiProvider('gemini').then(refresh)}>Gemini</button>
-          </div>
         </div>
         <div className="setting" role="radiogroup" aria-label="Generation mode">
           <label>Generation mode</label>
@@ -484,7 +582,7 @@ export default function App() {
           <div className="table-wrap">
             <table>
               <thead>
-                <tr><th>Date</th><th>Time</th><th>Image</th><th>Caption</th><th>Status</th></tr>
+                <tr><th>Date</th><th>Time</th><th>Image</th><th>Caption</th><th>Status</th><th /></tr>
               </thead>
               <tbody>
                 {(showAll ? state.history : state.history.slice(0, 5)).map((h) => {
@@ -502,6 +600,22 @@ export default function App() {
                         {h.error && h.status !== 'published' && <span className="error" title={h.error}>{shortError(h.error)}</span>}
                       </div></td>
                       <td>{(() => { const [label, cls] = postLabel(h, state.schedulingMode); return <span className={`badge ${cls}`}>{label}</span>; })()}</td>
+                      <td>
+                        {!['generating', 'uploading', 'posting'].includes(h.status) && (
+                          <button
+                            className="btn small danger"
+                            title="Remove this post - it will never be scheduled or uploaded"
+                            onClick={async () => {
+                              if (!window.confirm('Remove this post? Its image is deleted and it will never be scheduled or uploaded.')) return;
+                              const r = await api.removePost(h.id);
+                              if (!r.ok) setNotice({ tone: 'warn', title: r.message });
+                              refresh();
+                            }}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   );
                 })}

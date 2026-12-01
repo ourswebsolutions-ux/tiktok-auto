@@ -69,12 +69,39 @@ Closing the window keeps the automation running in the background (tray icon: Op
 Quit). The app starts hidden when you log in to your computer and resumes the remaining posts of the day.
 On GNOME, tray icons need the *AppIndicator* extension (`sudo apt install gnome-shell-extension-appindicator`).
 
-## Image & caption: ChatGPT or Gemini
+## Image & caption: ChatGPT
 
-A switch on the dashboard selects which website creates the image and the caption: **ChatGPT** (chatgpt.com) or
-**Gemini** (gemini.google.com). Both work the same way in your own logged-in Chrome: your prompt is sent exactly as
-written in a new chat, the image is captured (regenerated automatically if it fails), then the title, caption,
-hashtags and music keywords are written for that image. Each website's own image limit is detected and waited out.
+Images and captions are created with **ChatGPT** (chatgpt.com) in your own logged-in Chrome: your prompt is sent
+exactly as written in a new chat, the image is captured (regenerated automatically if it fails), then the title,
+caption, hashtags and music keywords are written for that image. ChatGPT's image limit is detected and waited out.
+(Gemini was removed. Older Gemini-made posts can be removed with *Remove Gemini-generated Posts* - see below.)
+
+## Automation cycle: scheduling <-> image generation
+
+*Start* in the **Automation cycle** bar runs everything automatically (TikTok-Based scheduling):
+
+1. **Phase A - scheduling:** ready posts are scheduled on TikTok (at the posting times, PKT) until TikTok says its
+   schedule is full. TikTok's real message is detected - the app has no fixed limit of its own. Then scheduling stops
+   (no retry loop), progress is saved and you get a notification.
+2. **Phase B - generation:** the ChatGPT tab(s) generate new posts (at least a small reserve) into *Pending upload*.
+3. **Phase C - repeat:** as soon as TikTok has room again (a scheduled post went live, or at the hourly re-check) the
+   app goes back to scheduling.
+
+*Pause* / *Resume* / *Stop* control the cycle; while it runs, the two switches are controlled by it.
+
+## TikTok account & posting times
+
+- **Remove** (in the posting schedule): removes one unwanted post - its image is deleted and it is never scheduled
+  or uploaded.
+- **Remove Gemini-generated Posts:** removes all Gemini-made posts that are not on TikTok (with their image files);
+  ChatGPT posts and posts already on TikTok are not touched.
+- **Reset for New TikTok Account:** log in to the new account in Chrome first. The app reads which account is logged
+  in, refuses if it is still the previous one, and after your confirmation queues every post that was on the previous
+  account again for the new account (re-planned from now). The previous account's history is kept (and no longer
+  counted), generated images and settings are kept.
+- **Recommended Posting Times:** reads your follower activity in TikTok Studio Analytics when TikTok provides it;
+  otherwise suggests clearly labelled general times for a Pakistan audience (PKT, UTC+5). Nothing changes until you
+  press *Apply*; the planner then uses exactly these times every day.
 
 ## Scheduling: Software-Based or TikTok-Based
 
@@ -119,7 +146,7 @@ posting times are the same in both modes, and automation runs continuously until
 
 *Generation mode* on the dashboard:
 
-- **Single tab** – one ChatGPT (or Gemini) tab generates images one after another.
+- **Single tab** – one ChatGPT tab generates images one after another.
 - **Multiple tabs** – "How many ChatGPT tabs do you want to use?" (2–10, default 5). Each tab is an independent
   image worker in your own Chrome: it takes the next post from one central queue (a post can never be taken by two
   tabs), sends that post's prompt in a new chat, waits for a real image, exports it, and immediately takes the next
@@ -153,7 +180,7 @@ The app runs two workers at the same time, each in its own Chrome tab:
 
 | Worker | Does | Post status |
 | --- | --- | --- |
-| **Image generation** | prompt → image → caption/hashtags in ChatGPT or Gemini, saved immediately | Waiting for image → Generating image → Image ready |
+| **Image generation** | prompt → image → caption/hashtags in ChatGPT, saved immediately | Waiting for image → Generating image → Image ready |
 | **TikTok upload** | uploads ready posts and schedules (TikTok-Based) or publishes them (Software-Based) | Uploading to TikTok → Scheduling on TikTok → Successfully scheduled / Published |
 
 - Image generation never waits for TikTok: if TikTok is slow or unavailable, images keep being generated and saved;
@@ -165,7 +192,7 @@ The app runs two workers at the same time, each in its own Chrome tab:
 
 ## Automatic retries and slow internet
 
-- If ChatGPT/Gemini shows an error ("Something went wrong", "Try again", no image), the app immediately asks it to
+- If ChatGPT shows an error ("Something went wrong", "Try again", no image), the app immediately asks it to
   regenerate the image – up to 6 times. Only a real usage-limit message pauses **image generation** (uploads continue).
 - Uploads are judged by **activity, not by a fixed time**: while the photo is still uploading (a request in flight or
   data moving, or TikTok's percentage changing) the app keeps waiting – on a slow connection as long as it takes. Only
