@@ -365,6 +365,8 @@ export default function App() {
   const [checking, setChecking] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [tabsInput, setTabsInput] = useState('');
+  const [zipBusy, setZipBusy] = useState(false);
+  const [zipMsg, setZipMsg] = useState('');
 
   const refresh = useCallback(async () => {
     const s = await api.getState();
@@ -558,8 +560,23 @@ export default function App() {
         </div>
         <div className="setting">
           <label>Export folder</label>
-          <button className="btn small" onClick={() => api.openExport()} title={state.exportDir || ''}>Open export folder</button>
+          <div className="export-actions">
+            <button className="btn small" onClick={() => api.openExport()} title={state.exportDir || ''}>Open export folder</button>
+            <button
+              className="btn small primary"
+              disabled={zipBusy}
+              title="All generated images as PNG, with caption + hashtags, in one ZIP file"
+              onClick={async () => {
+                setZipBusy(true);
+                try {
+                  const r = await api.exportZip();
+                  setZipMsg(r.ok ? `ZIP saved: ${r.count} posts (PNG) - ${r.file}` : r.message);
+                } finally { setZipBusy(false); }
+              }}
+            >{zipBusy ? 'Creating ZIP…' : 'Export all as ZIP (PNG)'}</button>
+          </div>
         </div>
+        {zipMsg && <p className="hint">{zipMsg}</p>}
         <p className="hint">
           {state.schedulingMode === 'tiktok'
             ? 'Images are generated continuously and every ready post is scheduled on TikTok for its calculated time (next 10 days, TikTok\'s maximum).'

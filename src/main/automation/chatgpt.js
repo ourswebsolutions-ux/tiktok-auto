@@ -8,6 +8,7 @@
 // Older/alternative markup is kept as a fallback.
 
 const fs = require('fs');
+const { toPng } = require('../png');
 const { NeedsHumanError, RateLimitError, UiError, sleep, waitUntil, visible, safeClick, gotoSafe, detectChallenge } = require('./util');
 
 // A regular chat is required: ChatGPT does not allow image generation in temporary chats.
@@ -420,10 +421,13 @@ async function sendAndCaptureImage(page, message, { shouldAbort, onProblem } = {
   };
 }
 
-function saveImage(best, fileBase) {
-  const file = `${fileBase}.${imageType(best.body)}`;
-  fs.writeFileSync(file, best.body);
-  return { file, buffer: best.body, width: best.size.w, height: best.size.h };
+// Always saved as PNG (a JPEG / WEBP from ChatGPT is converted first).
+async function saveImage(best, fileBase, page) {
+  const png = await toPng(best.body, page);
+  const body = png || best.body;
+  const file = `${fileBase}.${png ? 'png' : imageType(best.body)}`;
+  fs.writeFileSync(file, body);
+  return { file, buffer: body, width: best.size.w, height: best.size.h };
 }
 
 /**
@@ -484,7 +488,7 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
     if (connErrors) err.chatConnection = true; // the worker opens a brand-new tab for the next try
     throw err;
   }
-  let saved = saveImage(img, fileBase);
+  let saved = await saveImage(img, fileBase, page);
   log.info(`Image saved: ${saved.file} (${saved.width}x${saved.height})`);
 
   let reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort, onProblem });
@@ -508,7 +512,7 @@ async function generatePostWith(d, page, { userPrompt, recent, isDuplicate, isDu
       const again = await d.sendAndCaptureImage(page, 'This is too similar to something I already posted. Create a new, clearly different image following my original instructions above exactly.', { shouldAbort, onProblem });
       if (!again.image) throw new UiError(`${d.name} did not create a replacement image`);
       fs.rmSync(saved.file, { force: true });
-      saved = saveImage(again.image, fileBase);
+      saved = await saveImage(again.image, fileBase, page);
       // eslint-disable-next-line no-await-in-loop
       reply = await d.ask(page, buildDetailsPrompt(recent), { shouldAbort, onProblem });
       continue;

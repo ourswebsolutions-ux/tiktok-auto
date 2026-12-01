@@ -872,3 +872,63 @@ test('image: after "No response" the "generate anyway" message is sent; repeated
   assert.ok(store.getPost(g).next_try_at <= Date.now() + 1000, 'retried immediately');
   store.close();
 });
+
+// Reads a ZIP back (local headers) and checks every file's CRC.
+function readZip(file) {
+  const zlib = require('zlib');
+  const { crc32 } = require('../src/main/zip');
+  const buf = fs.readFileSync(file);
+  const out = {};
+  let i = 0;
+  while (buf.readUInt32LE(i) === 0x04034b50) {
+    const method = buf.readUInt16LE(i + 8); const crc = buf.readUInt32LE(i + 14);
+    const size = buf.readUInt32LE(i + 18); const nameLen = buf.readUInt16LE(i + 26); const extra = buf.readUInt16LE(i + 28);
+    const name = buf.toString('utf8', i + 30, i + 30 + nameLen);
+    const body = buf.subarray(i + 30 + nameLen + extra, i + 30 + nameLen + extra + size);
+    const data = method === 8 ? zlib.inflateRawSync(body) : body;
+    assert.strictEqual(crc32(data), crc, `CRC of ${name}`);
+    out[name] = data;
+    i += 30 + nameLen + extra + size;
+  }
+  assert.strictEqual(buf.readUInt32LE(buf.length - 22), 0x06054b50, 'end of central directory');
+  assert.strictEqual(buf.readUInt16LE(buf.length - 12), Object.keys(out).length);
+  return out;
+}
+
+test('export all as ZIP: every generated image as PNG with its caption + hashtags; removed posts left out', async () => {
+  const { toPng } = require('../src/main/png');
+  const png = Buffer.alloc(64); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(0x0d0a1a0a, 4); png.writeUInt32BE(1024, 16); png.writeUInt32BE(1024, 20);
+  assert.strictEqual(await toPng(png, null), png, 'PNG stays as it is');
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  let asked = 0;
+  const fakePage = { evaluate: async () => { asked++; return png.toString('base64'); } };
+  assert.ok((await toPng(jpg, fakePage)).equals(png), 'a JPEG is converted to PNG in the Chrome tab');
+  assert.strictEqual(asked, 1);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tap-zip-'));
+  const store = new Store(tmpDb());
+  const { Engine } = require('../src/main/engine');
+  const engine = new Engine({ store, chrome: { isConnected: () => false, closePage: async () => {} }, dirs: { screenshots: dir, media: dir, export: path.join(dir, 'export') }, log: quietLog });
+  assert.strictEqual(engine.exportZip().ok, false, 'nothing to export yet');
+  const mk = (status, extra = {}) => {
+    const id = store.createPost(dayKey(), Date.now() + 3600e3);
+    const f = path.join(dir, `post-${id}.png`); fs.writeFileSync(f, png);
+    store.updatePost(id, { status, image_path: f, title: `T${id}`, caption: `Caption ${id}`, hashtags: JSON.stringify(['#a', '#b']), ...extra });
+    return id;
+  };
+  const ready = mk('ready');
+  const pub = mk('published');
+  const gone = mk('removed');
+  const r = engine.exportZip();
+  assert.ok(r.ok && fs.existsSync(r.file) && /\.zip$/.test(r.file));
+  assert.strictEqual(r.count, 2);
+  const files = readZip(r.file);
+  const names = Object.keys(files);
+  assert.strictEqual(names.filter((n) => n.endsWith('.png')).length, 2, 'images are PNG');
+  assert.ok(names.some((n) => n.includes(`post-${ready}.png`)) && names.some((n) => n.includes(`post-${pub}.png`)));
+  assert.ok(!names.some((n) => n.includes(`post-${gone}.`)), 'removed posts are not exported');
+  const txt = files[names.find((n) => n.endsWith(`post-${ready}.txt`))].toString();
+  assert.ok(txt.includes(`Caption ${ready}`) && txt.includes('#a #b'));
+  assert.ok(files[names.find((n) => n.endsWith(`post-${ready}.png`))].equals(png));
+  store.close();
+});

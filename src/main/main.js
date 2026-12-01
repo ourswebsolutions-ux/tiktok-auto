@@ -162,6 +162,11 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('genmode:set', (_e, mode, tabs) => engine.setGenMode(mode, tabs));
     ipcMain.handle('generate:set', (_e, on) => engine.setGenerate(!!on));
     ipcMain.handle('upload:set', (_e, on) => engine.setUpload(!!on));
+    ipcMain.handle('export:zip', async () => {
+      const r = engine.exportZip();
+      if (r.ok) shell.showItemInFolder(r.file);
+      return r;
+    });
     ipcMain.handle('export:open', async () => { fs.mkdirSync(dirs.export, { recursive: true }); const err = await shell.openPath(dirs.export); return { ok: !err, message: err }; });
     ipcMain.handle('automation:start', () => engine.start());
     ipcMain.handle('automation:stop', () => { engine.stop(); return { ok: true }; });
