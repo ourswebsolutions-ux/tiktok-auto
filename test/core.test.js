@@ -328,7 +328,7 @@ test('sound: Urdu motivational lines - only Urdu-search results, spoken sounds p
   assert.ok(URDU_SOUND_QUERIES.length >= 8);
 });
 
-test('sound: Urdu = TikTok search "motivation deep lines in urdu", random pick from the whole result list', () => {
+test('sound: Urdu = TikTok search "motivation deep lines in urdu", random pick from the top 5 results', () => {
   const { pickUrduSounds, collectMusic, URDU_SOUND_SEARCH } = require('../src/main/automation/tiktok');
   assert.strictEqual(URDU_SOUND_SEARCH, 'motivation deep lines in urdu');
   const m = new Map();
@@ -338,16 +338,19 @@ test('sound: Urdu = TikTok search "motivation deep lines in urdu", random pick f
     { music_info: { id_str: 'b', title: 'Deep lines 2', author: 'B', user_count: 120000 } },
     { music_info: { id_str: 'c', title: 'Deep lines 3', author: 'C', user_count: 7000 } },
     { music_info: { id_str: 'd', title: 'Blocked', author: 'D', user_count: 7000, can_not_reuse: true } },
+    { music_info: { id_str: 'e', title: 'Deep lines 5', author: 'E', user_count: 10 } },
+    { music_info: { id_str: 'f', title: 'Deep lines 6', author: 'F', user_count: 10 } },
+    { music_info: { id_str: 'g', title: 'Deep lines 7', author: 'G', user_count: 9000000 } },
   ] }, `search:${URDU_SOUND_SEARCH}`, m);
   const firsts = new Set();
   for (let i = 0; i < 200; i++) {
     const list = pickUrduSounds(m, ['Deep lines 3 - C']);
-    assert.deepStrictEqual(list.map((x) => x.id).slice().sort(), ['a', 'b', 'c'], 'every usable sound of the list (also small ones), no suggestions, no blocked');
+    assert.deepStrictEqual(list.map((x) => x.id).slice().sort(), ['a', 'b', 'c', 'e', 'f'], 'the first 5 usable results in list order - not the 6th, no suggestions, no blocked');
     assert.strictEqual(list[list.length - 1].id, 'c', 'recently used sound only as last resort');
     assert.strictEqual(list[0].query, URDU_SOUND_SEARCH);
     firsts.add(list[0].id);
   }
-  assert.deepStrictEqual([...firsts].sort(), ['a', 'b'], 'random choice each time');
+  assert.deepStrictEqual([...firsts].sort(), ['a', 'b', 'e', 'f'], 'random choice each time');
 });
 
 test('switches: Generate and Auto upload work independently; both off pauses everything', async () => {

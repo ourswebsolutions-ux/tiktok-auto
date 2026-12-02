@@ -250,8 +250,8 @@ The app runs two workers at the same time, each in its own Chrome tab:
 The *Sound* setting on the dashboard selects what is attached to each post:
 
 - **Urdu motivation** (default): TikTok's sound search is opened with **"motivation deep lines in urdu"** and a
-  **random** sound from the list TikTok shows is used for every post (nothing from ChatGPT). Recently used sounds are
-  only picked again when nothing else is left; sounds TikTok does not allow to be used are skipped.
+  **random one of the top 5** results is used for every post (nothing from ChatGPT). A recently used sound is only
+  picked again when all 5 were used recently; sounds TikTok does not allow to be used are skipped.
 - **Music**: background music that fits the post's mood, as described below.
 
 ### Music
