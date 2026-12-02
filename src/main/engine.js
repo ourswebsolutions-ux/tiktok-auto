@@ -17,7 +17,7 @@ const { ChromeUnavailableError, INSTRUCTIONS } = require('./automation/chrome');
 const chatgpt = require('./automation/chatgpt');
 const tiktok = require('./automation/tiktok');
 const { imageSize, imageType } = require('./automation/chatgpt');
-const { writeZip } = require('./zip');
+const { writeZip, listZip } = require('./zip');
 const { convertWithElectron, isPng } = require('./png');
 const {
   NeedsHumanError, RateLimitError, AbortedError, UiError, ScheduleLimitError, jaccard, sha256, captionKey, detectChallenge, screenshot,
@@ -743,13 +743,44 @@ class Engine extends EventEmitter {
     }
   }
 
-  // One ZIP with ONLY the PNG images of every generated post that still has its image (no text/json files),
-  // named by posting date. Saved in the export folder.
-  exportZip({ now = new Date() } = {}) {
+  // Once: images in ZIPs made by earlier versions (still in the export folder) count as already exported.
+  backfillExported() {
+    if (this.store.getSetting('export_backfilled', '0') === '1') return;
+    const zips = fs.existsSync(this.dirs.export) ? fs.readdirSync(this.dirs.export).filter((f) => /^TikTok-(Images|Posts)_.*\.zip$/.test(f)) : [];
+    for (const f of zips) {
+      try {
+        const file = path.join(this.dirs.export, f);
+        const madeAt = fs.statSync(file).mtimeMs;
+        const done = [];
+        for (const name of listZip(file)) {
+          const m = name.match(/_post-(\d+)\.(png|jpe?g|webp)$/);
+          const p = m && this.store.getPost(Number(m[1]));
+          // An image regenerated after that ZIP was made is a new one.
+          if (p && p.image_path && fs.existsSync(p.image_path) && fs.statSync(p.image_path).mtimeMs <= madeAt) done.push(p.image_path);
+        }
+        this.store.markImagesExported(done, Math.round(madeAt));
+      } catch (e) { this.log.warn(`Could not read the earlier export ${f}: ${e.message}`); }
+    }
+    this.store.setSetting('export_backfilled', '1');
+  }
+
+  // One ZIP with ONLY the PNG images (no text/json files), named by posting date, saved in the export folder:
+  // every generated image, or with onlyNew just the ones that were never exported before.
+  exportZip({ now = new Date(), onlyNew = false } = {}) {
     if (!this.dirs.export) return { ok: false, message: 'No export folder' };
+    this.backfillExported();
+    const exported = this.store.exportedImages();
+    const seen = new Set(); // posts re-queued after a reset share one image file: it is exported once
     const statuses = ['ready', 'uploading', 'posting', 'failed', 'missed', 'scheduled', 'generating', 'tiktok_scheduled', 'published', 'unverified'];
-    const posts = this.store.postsWithStatus(statuses).filter((p) => p.image_path && fs.existsSync(p.image_path));
-    if (!posts.length) return { ok: false, message: 'There are no generated images to export yet.' };
+    const all = this.store.postsWithStatus(statuses).filter((p) => {
+      if (!p.image_path || seen.has(p.image_path) || !fs.existsSync(p.image_path)) return false;
+      seen.add(p.image_path);
+      return true;
+    });
+    if (!all.length) return { ok: false, message: 'There are no generated images to export yet.' };
+    const posts = onlyNew ? all.filter((p) => !exported.has(p.image_path)) : all;
+    if (!posts.length) return { ok: false, message: 'No new images - everything has already been exported.' };
+    const done = [];
     const entries = [];
     let converted = 0;
     let skipped = 0;
@@ -763,12 +794,14 @@ class Engine extends EventEmitter {
         img = png; converted++;
       }
       entries.push({ name: `${stamp}_post-${p.id}.png`, data: img });
+      done.push(p.image_path);
     }
     if (!entries.length) return { ok: false, message: 'No image could be exported as PNG.' };
     fs.mkdirSync(this.dirs.export, { recursive: true });
     const stamp = `${dayKey(now)}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-    const file = writeZip(path.join(this.dirs.export, `TikTok-Images_${stamp}.zip`), entries);
-    this.log.info(`Exported ${entries.length} PNG images as ZIP: ${file}${skipped ? ` - ${skipped} image(s) could not be converted to PNG and were left out` : ''}`);
+    const file = writeZip(path.join(this.dirs.export, `TikTok-Images_${onlyNew ? 'new_' : ''}${stamp}.zip`), entries);
+    this.store.markImagesExported(done); // only after the ZIP was really written
+    this.log.info(`Exported ${entries.length} ${onlyNew ? 'new ' : ''}PNG images as ZIP: ${file}${skipped ? ` - ${skipped} image(s) could not be converted to PNG and were left out` : ''}`);
     return { ok: true, file, count: entries.length, converted, skipped };
   }
 

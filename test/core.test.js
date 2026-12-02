@@ -1011,3 +1011,40 @@ test('each tab reuses its own ChatGPT chat: next image in the same chat with a n
   for (let i = 0; i <= MAX_IMAGES_PER_CHAT; i++) await generatePostWith(d3, tab3, opts(`3-${i}`));
   assert.strictEqual(d3.opened, 2, `new chat only after ${MAX_IMAGES_PER_CHAT} images`);
 });
+
+test('export: "new only" takes just images never exported before, "all" takes everything; earlier ZIPs are recognised', () => {
+  const { Engine } = require('../src/main/engine');
+  const { writeZip } = require('../src/main/zip');
+  const png = Buffer.alloc(64); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(0x0d0a1a0a, 4);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tap-zipnew-'));
+  const exp = path.join(dir, 'export'); fs.mkdirSync(exp);
+  const store = new Store(tmpDb());
+  const engine = new Engine({ store, chrome: { isConnected: () => false, closePage: async () => {} }, dirs: { screenshots: dir, media: dir, export: exp }, log: quietLog });
+  let n = 0;
+  const addImage = (id) => { const f = path.join(dir, `post-${id}-${++n}.png`); fs.writeFileSync(f, png); store.updatePost(id, { status: 'ready', image_path: f, caption: `c${id}` }); return f; };
+  const mk = () => { const id = store.createPost(dayKey(), Date.now() + 3600e3); addImage(id); return id; };
+  const ids = (r) => Object.keys(readZip(r.file)).map((x) => Number(x.match(/post-(\d+)\.png$/)[1])).sort((a, b) => a - b);
+  let t = Date.now();
+  const at = () => new Date(t += 1000); // separate file names
+
+  const old = mk(); const a = mk();
+  const oldZip = writeZip(path.join(exp, 'TikTok-Images_2026-12-01_100000.zip'), [{ name: `2026-12-01_1000_post-${old}.png`, data: png }]);
+  fs.utimesSync(oldZip, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  assert.deepStrictEqual(ids(engine.exportZip({ onlyNew: true, now: at() })), [a], 'image from an earlier ZIP is not new');
+  const none = engine.exportZip({ onlyNew: true, now: at() });
+  assert.strictEqual(none.ok, false); assert.match(none.message, /No new images/);
+
+  const b = mk();
+  assert.deepStrictEqual(ids(engine.exportZip({ onlyNew: true, now: at() })), [b]);
+  const c = mk();
+  assert.deepStrictEqual(ids(engine.exportZip({ now: at() })), [old, a, b, c], '"all" = exported before + new');
+  assert.strictEqual(engine.exportZip({ onlyNew: true, now: at() }).ok, false, '"all" marks its images as exported too');
+
+  // Same image queued again for a new account is not new and not exported twice; a regenerated image is new.
+  store.clonePostContent(store.getPost(a), { day: dayKey(), slot: Date.now() + 9e6, account: 'x' });
+  assert.strictEqual(engine.exportZip({ onlyNew: true, now: at() }).ok, false);
+  assert.strictEqual(engine.exportZip({ now: at() }).count, 4);
+  addImage(b);
+  assert.deepStrictEqual(ids(engine.exportZip({ onlyNew: true, now: at() })), [b]);
+  store.close();
+});

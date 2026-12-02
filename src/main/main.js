@@ -162,8 +162,8 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('genmode:set', (_e, mode, tabs) => engine.setGenMode(mode, tabs));
     ipcMain.handle('generate:set', (_e, on) => engine.setGenerate(!!on));
     ipcMain.handle('upload:set', (_e, on) => engine.setUpload(!!on));
-    ipcMain.handle('export:zip', async () => {
-      const r = engine.exportZip();
+    ipcMain.handle('export:zip', async (_e, onlyNew) => {
+      const r = engine.exportZip({ onlyNew: !!onlyNew });
       if (r.ok) shell.showItemInFolder(r.file);
       return r;
     });

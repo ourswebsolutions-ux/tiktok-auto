@@ -46,6 +46,12 @@ CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
 -- Hard guarantee against publishing (or scheduling on TikTok) the same caption twice.
 -- (created after the migrations below, per TikTok account)
 DROP INDEX IF EXISTS uniq_posted_caption;
+-- Images that were already exported in a ZIP (by file: a post re-queued for a new account shares its image file,
+-- a regenerated image is a new file).
+CREATE TABLE IF NOT EXISTS exported_images (
+  image_path TEXT PRIMARY KEY,
+  exported_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cache (
   key TEXT PRIMARY KEY,
   value TEXT,
@@ -259,6 +265,15 @@ class Store {
       p.title, p.topic_keywords, p.image_path, null, p.caption_key, p.ai_provider, account,
     );
     return Number(r.lastInsertRowid);
+  }
+
+  exportedImages() {
+    return new Set(this.db.prepare('SELECT image_path FROM exported_images').all().map((r) => r.image_path));
+  }
+
+  markImagesExported(paths, at = Date.now()) {
+    const st = this.db.prepare('INSERT OR IGNORE INTO exported_images(image_path, exported_at) VALUES(?, ?)');
+    for (const p of paths) st.run(p, at);
   }
 
   // Every post that has a generated image (waiting, being uploaded, scheduled or published).

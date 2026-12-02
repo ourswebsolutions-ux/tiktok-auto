@@ -25,7 +25,7 @@ contextBridge.exposeInMainWorld('api', {
   setGenMode: (mode, tabs) => ipcRenderer.invoke('genmode:set', mode, tabs),
   setUpload: (on) => ipcRenderer.invoke('upload:set', on),
   openExport: () => ipcRenderer.invoke('export:open'),
-  exportZip: () => ipcRenderer.invoke('export:zip'),
+  exportZip: (onlyNew) => ipcRenderer.invoke('export:zip', onlyNew),
   setWarmup: (on) => ipcRenderer.invoke('warmup:set', on),
   warmupPause: () => ipcRenderer.invoke('warmup:pause'),
   warmupResume: () => ipcRenderer.invoke('warmup:resume'),

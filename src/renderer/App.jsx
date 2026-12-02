@@ -397,7 +397,7 @@ export default function App() {
   const [checking, setChecking] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [tabsInput, setTabsInput] = useState('');
-  const [zipBusy, setZipBusy] = useState(false);
+  const [zipBusy, setZipBusy] = useState(''); // label of the running export
   const [viewer, setViewer] = useState(null); // post id shown full size
   const [zipMsg, setZipMsg] = useState('');
 
@@ -595,18 +595,26 @@ export default function App() {
           <label>Export folder</label>
           <div className="export-actions">
             <button className="btn small" onClick={() => api.openExport()} title={state.exportDir || ''}>Open export folder</button>
-            <button
-              className="btn small primary"
-              disabled={zipBusy}
-              title="All generated images as PNG files in one ZIP"
-              onClick={async () => {
-                setZipBusy(true);
-                try {
-                  const r = await api.exportZip();
-                  setZipMsg(r.ok ? `ZIP saved: ${r.count} PNG images - ${r.file}` : r.message);
-                } finally { setZipBusy(false); }
-              }}
-            >{zipBusy ? 'Creating ZIP…' : 'Export all as ZIP (PNG)'}</button>
+            {[
+              [true, 'Export new only (ZIP)', 'Only images that were not exported before'],
+              [false, 'Export all (ZIP)', 'All generated images: already exported ones and new ones'],
+            ].map(([onlyNew, label, title]) => (
+              <button
+                key={label}
+                className={`btn small ${onlyNew ? 'primary' : ''}`}
+                disabled={!!zipBusy}
+                title={title}
+                onClick={async () => {
+                  setZipBusy(label);
+                  try {
+                    const r = await api.exportZip(onlyNew);
+                    setZipMsg(r.ok ? `ZIP saved: ${r.count} ${onlyNew ? 'new ' : ''}PNG images - ${r.file}` : r.message);
+                  } catch (e) {
+                    setZipMsg(`Export failed: ${e.message}`);
+                  } finally { setZipBusy(''); }
+                }}
+              >{zipBusy === label ? 'Creating ZIP…' : label}</button>
+            ))}
           </div>
         </div>
         {zipMsg && <p className="hint">{zipMsg}</p>}
@@ -659,15 +667,12 @@ export default function App() {
           <div className="table-wrap">
             <table>
               <thead>
-                <tr><th>Date</th><th>Time</th><th>Image</th><th>Caption</th><th>Status</th><th /></tr>
+                <tr><th>Image</th><th>Caption</th><th>Status</th><th /></tr>
               </thead>
               <tbody>
                 {(showAll ? state.history : state.history.slice(0, 5)).map((h) => {
-                  const t = h.published_at || h.slot_at || h.scheduled_at;
                   return (
                     <tr key={h.id}>
-                      <td className="nowrap">{fmtDate(t)}</td>
-                      <td className="nowrap">{fmtTime(t)}</td>
                       <td>{h.image_path
                         ? (
                           <button type="button" className="thumb-btn" title="Click to view the image" aria-label={`View image of post ${h.id}`} onClick={() => setViewer(h.id)}>

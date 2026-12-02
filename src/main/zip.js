@@ -85,4 +85,25 @@ function writeZip(file, entries) {
   return file;
 }
 
-module.exports = { writeZip, crc32 };
+// File names inside a ZIP (reads only its directory, not the images).
+function listZip(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const { size } = fs.fstatSync(fd);
+    const end = Buffer.alloc(22);
+    if (size < 22) return [];
+    fs.readSync(fd, end, 0, 22, size - 22);
+    if (end.readUInt32LE(0) !== 0x06054b50) return [];
+    const cen = Buffer.alloc(end.readUInt32LE(12));
+    fs.readSync(fd, cen, 0, cen.length, end.readUInt32LE(16));
+    const names = [];
+    for (let i = 0; i + 46 <= cen.length && cen.readUInt32LE(i) === 0x02014b50;) {
+      const n = cen.readUInt16LE(i + 28);
+      names.push(cen.toString('utf8', i + 46, i + 46 + n));
+      i += 46 + n + cen.readUInt16LE(i + 30) + cen.readUInt16LE(i + 32);
+    }
+    return names;
+  } finally { fs.closeSync(fd); }
+}
+
+module.exports = { writeZip, listZip, crc32 };
